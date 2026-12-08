@@ -1309,6 +1309,602 @@ def resolve_run_target(target: str) -> tuple[str, dict | None]:
 
 
 # ---------------------------------------------------------------------------
+# Structured Output & Error Inspection (Gradle workers, task tree, diagnostics)
+# ---------------------------------------------------------------------------
+
+PROGRESS_LINE_RE = re.compile(
+    r"^\s*([<|][^|>\n]{2,}[>|])\s+(\d{1,3})%\s+(INITIALIZING|CONFIGURING|EXECUTING|WAITING)(?:\s+\[([^\]]+)\])?\s*$"
+)
+BUILD_OUTCOME_RE = re.compile(r"^BUILD\s+(SUCCESSFUL|FAILED)(?:\s+in\s+([^\n]+))?\s*$")
+ACTIONABLE_TASKS_RE = re.compile(r"^\d+\s+actionable\s+tasks?:\s+.+$")
+TASK_HEADER_RE = re.compile(
+    r"^>\s+Task\s+(:[^\s]+)(?:\s+(UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED|FAILED))?\s*$"
+)
+KOTLIN_DIAG_COLON_RE = re.compile(r"^(e|w):\s+(?:file://)?(.+?):(\d+):(\d+)\s+(.+)$")
+KOTLIN_DIAG_PAREN_RE = re.compile(r"^(e|w):\s+(?:file://)?(.+?):\s*\((\d+),\s*(\d+)\):\s*(.+)$")
+JAVA_DIAG_RE = re.compile(r"^(.+?\.java):(\d+):\s+(error|warning):\s+(.+)$")
+JUNIT_FAILED_RE = re.compile(r"^([\w.$]+)\s+>\s+(.+?)\s+FAILED$")
+GRADLE_WHERE_RE = re.compile(r"^(?:Build file|Settings file|Script)\s+'([^']+)'\s+line:\s*(\d+)$")
+PLUGIN_MISSING_RE = re.compile(
+    r"Plugin\s+\[id:\s*'([^']+)'(?:,\s*version:\s*'([^']+)')?[^\]]*\]\s+was not found"
+)
+TASK_FAILED_WHAT_RE = re.compile(r"^Execution failed for task '(:[^']+)'\.?$")
+JVM_EXCEPTION_RE = re.compile(
+    r"^(?:Exception in thread \"[^\"]+\"\s+|Caused by:\s+)([a-zA-Z0-9_.$]+(?:Exception|Error|Throwable))(?::\s*(.*))?$"
+)
+STACK_AT_RE = re.compile(r"^\s+at\s+(?:[^\s()]+/)?([\w.$<>]+)\(([^():]+):(\d+)\)")
+TS_DIAG_RE = re.compile(
+    r"^(.+?\.[tj]sx?)(?:\((\d+),(\d+)\)|:(\d+):(\d+))\s*[:-]\s*(error|warning)\s+(TS\d+:\s*.+)$"
+)
+PY_TRACE_FILE_RE = re.compile(r'^\s*File "(.+?)", line (\d+), in (.+)$')
+RUST_DIAG_RE = re.compile(r"^(error|warning)(?:\[([A-Z]\d+)\])?:\s*(.+)$")
+RUST_ARROW_RE = re.compile(r"^\s*-->\s+(.+?):(\d+):(\d+)$")
+INLINE_FILE_REF_RE = re.compile(
+    r"(?:file://)?([/\w.~-]+\.(?:kt|kts|java|groovy|toml|xml|py|ts|tsx|js|jsx|rs)):(\d+)(?::(\d+))?"
+)
+
+INDEX_SKIP_DIRS = {".git", ".gradle", "build", "node_modules", "target", ".idea", "__pycache__", "out", "dist"}
+FRAMEWORK_PREFIXES = ("java.", "javax.", "jdk.", "sun.", "kotlin.", "kotlinx.", "org.gradle.", "groovy.")
+
+
+def _normalize_pty_text(raw_text: str) -> str:
+    text = strip_ansi(raw_text or "").replace("\r\n", "\n")
+    out_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        if "\r" in raw_line:
+            segs = [seg for seg in raw_line.split("\r") if seg]
+            out_lines.append(segs[-1] if segs else "")
+        else:
+            out_lines.append(raw_line)
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+    return "\n".join(out_lines)
+
+
+def _split_task_path(task_path: str) -> tuple[str, str]:
+    parts = task_path.split(":")
+    name = parts[-1] or task_path
+    mod = ":".join(parts[:-1])
+    return (mod if mod else "root"), name
+
+
+def _build_repo_file_index(repo_dir: Path | None) -> dict[str, list[Path]]:
+    index: dict[str, list[Path]] = {}
+    if not repo_dir or not repo_dir.is_dir():
+        return index
+    count = 0
+    for root_str, dirs, files in os.walk(repo_dir):
+        dirs[:] = [d for d in dirs if d not in INDEX_SKIP_DIRS]
+        for fname in files:
+            index.setdefault(fname, []).append(Path(root_str) / fname)
+            count += 1
+            if count >= 3000:
+                return index
+    return index
+
+
+def _resolve_file_ref(
+    raw_path: str,
+    line: int,
+    column: int | None = None,
+    repo_dir: Path | None = None,
+    cwd_dir: Path | None = None,
+    class_hint: str | None = None,
+    file_index: dict[str, list[Path]] | None = None,
+) -> dict:
+    cleaned = raw_path.strip()
+    if cleaned.startswith("file://"):
+        cleaned = cleaned[7:]
+    cand = Path(cleaned)
+    resolved: Path | None = None
+
+    if cand.is_absolute():
+        resolved = cand
+    else:
+        for base in (cwd_dir, repo_dir):
+            if base:
+                probe = base / cand
+                if probe.is_file():
+                    resolved = probe
+                    break
+        if resolved is None:
+            resolved = (repo_dir / cand) if repo_dir else cand
+
+    if not resolved.is_file() and repo_dir and file_index is not None and "/" not in cleaned:
+        matches = file_index.get(cleaned) or []
+        if matches:
+            pkg_suffix = None
+            if class_hint:
+                cls_base = class_hint.split("$", 1)[0]
+                pkg_parts = cls_base.split(".")[:-1]
+                if pkg_parts:
+                    pkg_suffix = "/".join(pkg_parts) + "/" + cleaned
+            if pkg_suffix:
+                matched_pkg = next((m for m in matches if m.as_posix().endswith(pkg_suffix)), None)
+                if matched_pkg is not None:
+                    resolved = matched_pkg
+            if not resolved.is_file():
+                resolved = matches[0]
+
+    display_path = cleaned
+    if repo_dir:
+        try:
+            display_path = str(resolved.relative_to(repo_dir))
+        except ValueError:
+            display_path = str(resolved)
+    elif resolved.is_absolute():
+        display_path = str(resolved)
+
+    return {
+        "path": str(resolved),
+        "displayPath": display_path,
+        "line": int(line),
+        "column": int(column) if column is not None else None,
+        "exists": resolved.is_file(),
+    }
+
+
+def _extract_gradle_progress_and_workers(lines: list[str]) -> tuple[dict, list[dict], int | None, int | None]:
+    last_prog_idx: int | None = None
+    last_prog_match: re.Match[str] | None = None
+    last_outcome_idx: int | None = None
+    last_outcome_match: re.Match[str] | None = None
+    actionable_summary: str | None = None
+    config_cache: str | None = None
+
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        pm = PROGRESS_LINE_RE.match(raw_line)
+        if pm:
+            last_prog_idx = idx
+            last_prog_match = pm
+        om = BUILD_OUTCOME_RE.match(stripped)
+        if om:
+            last_outcome_idx = idx
+            last_outcome_match = om
+        if ACTIONABLE_TASKS_RE.match(stripped):
+            actionable_summary = stripped
+        elif "Configuration cache entry stored." in stripped:
+            config_cache = "stored"
+        elif "Reusing configuration cache." in stripped:
+            config_cache = "reused"
+        elif "Calculating task graph" in stripped and config_cache is None:
+            config_cache = "calculating"
+
+    has_terminal_outcome = last_outcome_match is not None and (
+        last_prog_idx is None or (last_outcome_idx is not None and last_outcome_idx >= last_prog_idx)
+    )
+    outcome = None
+    duration = None
+    if has_terminal_outcome and last_outcome_match is not None:
+        outcome = "success" if last_outcome_match.group(1) == "SUCCESSFUL" else "failed"
+        duration = last_outcome_match.group(2).strip() if last_outcome_match.group(2) else None
+
+    build = {
+        "phase": "DONE" if has_terminal_outcome else (last_prog_match.group(3) if last_prog_match else None),
+        "percent": 100 if outcome == "success" else (int(last_prog_match.group(2)) if last_prog_match else None),
+        "elapsed": last_prog_match.group(4).strip() if (last_prog_match and last_prog_match.group(4)) else None,
+        "progressBar": last_prog_match.group(1) if last_prog_match else None,
+        "outcome": outcome,
+        "duration": duration,
+        "actionableSummary": actionable_summary,
+        "configCache": config_cache,
+    }
+
+    workers: list[dict] = []
+    if last_prog_idx is not None and not has_terminal_outcome:
+        slot = 0
+        for raw_line in lines[last_prog_idx + 1:]:
+            if not raw_line.startswith("> "):
+                continue
+            if raw_line.startswith(("> Task ", "> Configure project ", "> Run with ", "> Get more help")):
+                continue
+            body = raw_line[2:].strip()
+            if not body:
+                continue
+            slot += 1
+            if body == "IDLE":
+                workers.append({"slot": slot, "state": "idle", "task": None, "detail": "IDLE", "raw": "IDLE"})
+            elif body.startswith(":") and " > " in body:
+                tpart, dpart = body.split(" > ", 1)
+                workers.append({
+                    "slot": slot,
+                    "state": "busy",
+                    "task": tpart.strip(),
+                    "detail": dpart.strip(),
+                    "raw": body,
+                })
+            elif body.startswith(":"):
+                head = body.split(None, 1)
+                workers.append({
+                    "slot": slot,
+                    "state": "busy",
+                    "task": head[0],
+                    "detail": head[1].lstrip(" >") if len(head) > 1 else None,
+                    "raw": body,
+                })
+            else:
+                workers.append({"slot": slot, "state": "busy", "task": None, "detail": body, "raw": body})
+
+    return build, workers, last_prog_idx, last_outcome_idx
+
+
+def parse_run_output(
+    raw_text: str,
+    repo_dir: Path | None = None,
+    cwd_dir: Path | None = None,
+    kind: str = "gradle",
+) -> dict:
+    norm_text = _normalize_pty_text(raw_text)
+    lines = norm_text.split("\n") if norm_text else []
+
+    build, workers, last_prog_idx, _ = _extract_gradle_progress_and_workers(lines)
+    # Exclude the live footer when scanning completed log events if no final BUILD line followed it
+    footer_start = last_prog_idx if (last_prog_idx is not None and build["outcome"] is None) else len(lines)
+    scan_lines = lines[:footer_start]
+
+    status_map = {
+        None: "executed",
+        "UP-TO-DATE": "up-to-date",
+        "FROM-CACHE": "from-cache",
+        "NO-SOURCE": "no-source",
+        "SKIPPED": "skipped",
+        "FAILED": "failed",
+    }
+
+    tasks_by_path: dict[str, dict] = {}
+    task_order: list[str] = []
+    cur_task_path: str | None = None
+    in_failure_block = False
+
+    def ensure_task(tpath: str, status: str) -> dict:
+        if tpath not in tasks_by_path:
+            mod, name = _split_task_path(tpath)
+            tasks_by_path[tpath] = {
+                "path": tpath,
+                "module": mod,
+                "name": name,
+                "status": status,
+                "logLines": [],
+                "errorCount": 0,
+                "warningCount": 0,
+            }
+            task_order.append(tpath)
+        return tasks_by_path[tpath]
+
+    for line in scan_lines:
+        if line.startswith("FAILURE: Build failed"):
+            in_failure_block = True
+            cur_task_path = None
+            continue
+        if BUILD_OUTCOME_RE.match(line.strip()):
+            in_failure_block = False
+            cur_task_path = None
+            continue
+        tm = TASK_HEADER_RE.match(line)
+        if tm:
+            in_failure_block = False
+            tpath = tm.group(1)
+            st = status_map.get(tm.group(2), "executed")
+            entry = ensure_task(tpath, st)
+            entry["status"] = st
+            cur_task_path = tpath
+            continue
+        if cur_task_path and not in_failure_block and line.strip():
+            entry = tasks_by_path[cur_task_path]
+            if len(entry["logLines"]) < 25:
+                entry["logLines"].append(line.rstrip()[:300])
+
+    # Merge active worker tasks into the task tree
+    for w in workers:
+        tpath = w.get("task")
+        if tpath and tpath.startswith(":"):
+            entry = ensure_task(tpath, "running")
+            if entry["status"] != "failed":
+                entry["status"] = "running"
+
+    file_index = _build_repo_file_index(repo_dir)
+    issues: list[dict] = []
+    seen_issues: set[tuple] = set()
+
+    def add_issue(severity: str, category: str, title: str, detail: str | None, task: str | None, ref: dict | None) -> None:
+        key = (
+            severity,
+            category,
+            title.strip(),
+            ref.get("path") if ref else None,
+            ref.get("line") if ref else None,
+        )
+        if key in seen_issues:
+            return
+        seen_issues.add(key)
+        issues.append({
+            "severity": severity,
+            "kind": category,
+            "title": title.strip()[:220],
+            "detail": detail.strip() if detail and detail.strip() else None,
+            "task": task,
+            "ref": ref,
+        })
+
+    # Pass 1: inline diagnostics & failure blocks across scan_lines
+    cur_task_path = None
+    i = 0
+    n_scan = len(scan_lines)
+    while i < n_scan:
+        line = scan_lines[i]
+        tm = TASK_HEADER_RE.match(line)
+        if tm:
+            cur_task_path = tm.group(1)
+            i += 1
+            continue
+        if BUILD_OUTCOME_RE.match(line.strip()):
+            cur_task_path = None
+            i += 1
+            continue
+
+        # Kotlin compiler errors & warnings
+        km = KOTLIN_DIAG_COLON_RE.match(line) or KOTLIN_DIAG_PAREN_RE.match(line)
+        if km:
+            sev = "error" if km.group(1) == "e" else "warning"
+            ref = _resolve_file_ref(km.group(2), int(km.group(3)), int(km.group(4)), repo_dir, cwd_dir, file_index=file_index)
+            add_issue(sev, "kotlin", km.group(5), None, cur_task_path, ref)
+            i += 1
+            continue
+
+        # Java compiler errors & warnings
+        jm = JAVA_DIAG_RE.match(line)
+        if jm:
+            ref = _resolve_file_ref(jm.group(1), int(jm.group(2)), None, repo_dir, cwd_dir, file_index=file_index)
+            ctx: list[str] = []
+            j = i + 1
+            while j < n_scan and len(ctx) < 3:
+                nxt = scan_lines[j]
+                if not nxt.strip() or JAVA_DIAG_RE.match(nxt) or TASK_HEADER_RE.match(nxt) or nxt.startswith(("Note:", "FAILURE:")):
+                    break
+                ctx.append(nxt.rstrip())
+                j += 1
+            add_issue(jm.group(3), "java", jm.group(4), "\n".join(ctx) if ctx else None, cur_task_path, ref)
+            i = j
+            continue
+
+        # JUnit / Gradle test failure
+        tm_fail = JUNIT_FAILED_RE.match(line.strip())
+        if tm_fail:
+            cls_full = tm_fail.group(1)
+            cls_short = cls_full.split(".")[-1]
+            method = tm_fail.group(2).strip()
+            exc_line = None
+            ref = None
+            j = i + 1
+            while j < n_scan and j <= i + 5:
+                nxt = scan_lines[j]
+                if not nxt.startswith((" ", "\t")):
+                    break
+                s_nxt = nxt.strip()
+                st_m = STACK_AT_RE.match(nxt)
+                if st_m and ref is None and st_m.group(2).endswith((".kt", ".java")):
+                    ref = _resolve_file_ref(
+                        st_m.group(2),
+                        int(st_m.group(3)),
+                        None,
+                        repo_dir,
+                        cwd_dir,
+                        class_hint=st_m.group(1),
+                        file_index=file_index,
+                    )
+                elif s_nxt and exc_line is None and not s_nxt.startswith("at "):
+                    exc_line = s_nxt
+                j += 1
+            add_issue("error", "test", f"{cls_short} > {method}", exc_line, cur_task_path, ref)
+            i = j
+            continue
+
+        # Gradle FAILURE: Build failed with an exception.
+        if line.startswith("FAILURE: Build failed"):
+            where_ref: dict | None = None
+            what_lines: list[str] = []
+            section = None
+            j = i + 1
+            while j < n_scan:
+                nxt = scan_lines[j]
+                s_nxt = nxt.strip()
+                if BUILD_OUTCOME_RE.match(s_nxt) or s_nxt.startswith("* Try:") or s_nxt.startswith("* Exception is:"):
+                    break
+                if s_nxt == "* Where:":
+                    section = "where"
+                    j += 1
+                    continue
+                if s_nxt == "* What went wrong:":
+                    section = "what"
+                    j += 1
+                    continue
+                if section == "where" and s_nxt:
+                    wm = GRADLE_WHERE_RE.match(s_nxt)
+                    if wm:
+                        where_ref = _resolve_file_ref(wm.group(1), int(wm.group(2)), None, repo_dir, cwd_dir, file_index=file_index)
+                elif section == "what":
+                    what_lines.append(nxt)
+                j += 1
+
+            non_empty_what = [ln.strip() for ln in what_lines if ln.strip()]
+            if non_empty_what:
+                what_joined = "\n".join(non_empty_what)
+                pm_miss = PLUGIN_MISSING_RE.search(what_joined)
+                tf_m = TASK_FAILED_WHAT_RE.match(non_empty_what[0])
+                if pm_miss:
+                    pid = pm_miss.group(1)
+                    ver = pm_miss.group(2)
+                    title = f"Plugin '{pid}:{ver}' not found" if ver else f"Plugin '{pid}' not found"
+                    detail_lines = [ln for ln in non_empty_what[1:] if not ln.startswith("- Gradle Core Plugins")][:5]
+                    add_issue("error", "plugin", title, "\n".join(detail_lines) if detail_lines else None, None, where_ref)
+                elif tf_m:
+                    tpath = tf_m.group(1)
+                    reason_lines = [ln.lstrip("> ").strip() for ln in non_empty_what[1:]][:5]
+                    has_specific = any(
+                        iss["task"] == tpath and iss["kind"] in ("kotlin", "java", "test")
+                        for iss in issues
+                    )
+                    if not has_specific or where_ref is not None:
+                        add_issue(
+                            "error",
+                            "task",
+                            f"Task {tpath} failed",
+                            "\n".join(reason_lines) if reason_lines else None,
+                            tpath,
+                            where_ref,
+                        )
+                elif "Could not resolve" in what_joined or "Could not find" in what_joined:
+                    head_dep = next(
+                        (ln.lstrip("> ").strip() for ln in non_empty_what if "Could not resolve" in ln or "Could not find" in ln),
+                        non_empty_what[0].lstrip("> ").strip(),
+                    )
+                    rest_dep = [ln.lstrip("> ").strip() for ln in non_empty_what if ln.lstrip("> ").strip() != head_dep][:4]
+                    inline_ref = where_ref
+                    if inline_ref is None:
+                        im = INLINE_FILE_REF_RE.search(what_joined)
+                        if im:
+                            inline_ref = _resolve_file_ref(im.group(1), int(im.group(2)), int(im.group(3)) if im.group(3) else None, repo_dir, cwd_dir, file_index=file_index)
+                    add_issue("error", "dependency", head_dep, "\n".join(rest_dep) if rest_dep else None, None, inline_ref)
+                else:
+                    inline_ref = where_ref
+                    if inline_ref is None:
+                        im = INLINE_FILE_REF_RE.search(what_joined)
+                        if im:
+                            inline_ref = _resolve_file_ref(im.group(1), int(im.group(2)), int(im.group(3)) if im.group(3) else None, repo_dir, cwd_dir, file_index=file_index)
+                    add_issue(
+                        "error",
+                        "gradle",
+                        non_empty_what[0].lstrip("> ").strip(),
+                        "\n".join(ln.lstrip("> ").strip() for ln in non_empty_what[1:6]),
+                        None,
+                        inline_ref,
+                    )
+            i = j
+            continue
+
+        # JVM runtime exceptions & stacktraces
+        jvm_m = JVM_EXCEPTION_RE.match(line.strip())
+        if jvm_m:
+            exc_cls = jvm_m.group(1).split(".")[-1]
+            exc_msg = (jvm_m.group(2) or "").strip()
+            title = f"{exc_cls}: {exc_msg}" if exc_msg else exc_cls
+            frames: list[tuple[str, str, int, str]] = []
+            j = i + 1
+            while j < n_scan:
+                nxt = scan_lines[j]
+                sm = STACK_AT_RE.match(nxt)
+                if not sm:
+                    break
+                frames.append((sm.group(1), sm.group(2), int(sm.group(3)), nxt.strip()))
+                j += 1
+            best_ref = None
+            fallback_ref = None
+            for f_cls, f_file, f_line, _raw in frames:
+                cand_ref = _resolve_file_ref(f_file, f_line, None, repo_dir, cwd_dir, class_hint=f_cls, file_index=file_index)
+                if fallback_ref is None:
+                    fallback_ref = cand_ref
+                if not f_cls.startswith(FRAMEWORK_PREFIXES) and cand_ref["exists"]:
+                    best_ref = cand_ref
+                    break
+            add_issue(
+                "error",
+                "jvm",
+                title,
+                "\n".join(f[3] for f in frames[:4]) if frames else None,
+                cur_task_path,
+                best_ref or fallback_ref,
+            )
+            i = j
+            continue
+
+        # TypeScript diagnostics
+        ts_m = TS_DIAG_RE.match(line)
+        if ts_m:
+            ln_no = int(ts_m.group(2) or ts_m.group(4))
+            col_no = int(ts_m.group(3) or ts_m.group(5))
+            ref = _resolve_file_ref(ts_m.group(1), ln_no, col_no, repo_dir, cwd_dir, file_index=file_index)
+            add_issue(ts_m.group(6), "typescript", ts_m.group(7), None, cur_task_path, ref)
+            i += 1
+            continue
+
+        # Python traceback
+        if line.strip() == "Traceback (most recent call last):":
+            frames_py: list[tuple[str, int, str]] = []
+            exc_py: str | None = None
+            j = i + 1
+            while j < n_scan:
+                nxt = scan_lines[j]
+                pm = PY_TRACE_FILE_RE.match(nxt)
+                if pm:
+                    frames_py.append((pm.group(1), int(pm.group(2)), pm.group(3).strip()))
+                    j += 1
+                    continue
+                if nxt.startswith((" ", "\t")):
+                    j += 1
+                    continue
+                if nxt.strip():
+                    exc_py = nxt.strip()
+                    j += 1
+                break
+            if exc_py:
+                target_py = next((f for f in reversed(frames_py) if repo_dir and str(f[0]).startswith(str(repo_dir))), frames_py[-1] if frames_py else None)
+                ref = _resolve_file_ref(target_py[0], target_py[1], None, repo_dir, cwd_dir, file_index=file_index) if target_py else None
+                detail_py = f"in {target_py[2]}" if target_py else None
+                add_issue("error", "python", exc_py, detail_py, cur_task_path, ref)
+            i = j
+            continue
+
+        # Rust diagnostics
+        rs_m = RUST_DIAG_RE.match(line)
+        if rs_m and i + 1 < n_scan:
+            am = RUST_ARROW_RE.match(scan_lines[i + 1])
+            if am:
+                ref = _resolve_file_ref(am.group(1), int(am.group(2)), int(am.group(3)), repo_dir, cwd_dir, file_index=file_index)
+                code_prefix = f"[{rs_m.group(2)}] " if rs_m.group(2) else ""
+                add_issue(rs_m.group(1), "rust", f"{code_prefix}{rs_m.group(3)}", None, cur_task_path, ref)
+                i += 2
+                continue
+
+        i += 1
+
+    # Order errors before warnings while keeping natural appearance order within each severity
+    issues.sort(key=lambda item: 0 if item["severity"] == "error" else 1)
+
+    for iss in issues:
+        tpath = iss.get("task")
+        if tpath and tpath in tasks_by_path:
+            if iss["severity"] == "error":
+                tasks_by_path[tpath]["errorCount"] += 1
+            else:
+                tasks_by_path[tpath]["warningCount"] += 1
+
+    tasks = [tasks_by_path[tp] for tp in task_order]
+    stats = {
+        "totalTasks": len(tasks),
+        "executed": sum(1 for t in tasks if t["status"] == "executed"),
+        "cached": sum(1 for t in tasks if t["status"] == "from-cache"),
+        "upToDate": sum(1 for t in tasks if t["status"] == "up-to-date"),
+        "failed": sum(1 for t in tasks if t["status"] == "failed"),
+        "skipped": sum(1 for t in tasks if t["status"] in ("skipped", "no-source")),
+        "running": sum(1 for t in tasks if t["status"] == "running"),
+        "errors": sum(1 for iss in issues if iss["severity"] == "error"),
+        "warnings": sum(1 for iss in issues if iss["severity"] == "warning"),
+        "activeWorkers": sum(1 for w in workers if w["state"] == "busy"),
+        "idleWorkers": sum(1 for w in workers if w["state"] == "idle"),
+    }
+
+    return {
+        "rawText": norm_text,
+        "build": build,
+        "workers": workers,
+        "tasks": tasks,
+        "issues": issues,
+        "stats": stats,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1375,7 +1971,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
         return 1
     text = proc.stdout
     if args.strip_ansi:
-        text = strip_ansi(text)
+        text = _normalize_pty_text(text)
     if args.grep:
         pat = re.compile(args.grep, re.IGNORECASE)
         lines = [line for line in text.splitlines() if pat.search(line)]
@@ -1389,6 +1985,28 @@ def cmd_logs(args: argparse.Namespace) -> int:
         }, ensure_ascii=False))
     else:
         print(text)
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    addr, meta = resolve_run_target(args.target)
+    proc = hc_exec(["read", addr, "--lines", str(args.lines)], timeout=8.0)
+    if proc.returncode != 0:
+        print(json.dumps({"ok": False, "error": (proc.stderr or proc.stdout).strip()}), file=sys.stderr)
+        return 1
+    repo_raw = meta.get("repo") if meta else None
+    cwd_raw = meta.get("cwd") if meta else None
+    kind = (meta.get("kind") if meta else None) or "gradle"
+    repo_dir = Path(repo_raw).expanduser().resolve() if repo_raw else None
+    cwd_dir = Path(cwd_raw).expanduser().resolve() if cwd_raw else None
+    parsed = parse_run_output(proc.stdout, repo_dir=repo_dir, cwd_dir=cwd_dir, kind=kind)
+    print(json.dumps({
+        "ok": True,
+        "runId": meta.get("runId") if meta else None,
+        "terminal": addr,
+        "kind": kind,
+        **parsed,
+    }, ensure_ascii=False))
     return 0
 
 
@@ -1430,6 +2048,11 @@ def main() -> int:
     p_logs.add_argument("--strip-ansi", action="store_true")
     p_logs.add_argument("--json", action="store_true")
     p_logs.set_defaults(func=cmd_logs)
+
+    p_inspect = sub.add_parser("inspect", help="Parse live workers, Gradle tasks, and diagnostics")
+    p_inspect.add_argument("--target", required=True)
+    p_inspect.add_argument("--lines", type=int, default=400)
+    p_inspect.set_defaults(func=cmd_inspect)
 
     args = parser.parse_args()
     return args.func(args)

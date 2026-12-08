@@ -206,6 +206,139 @@ args = ["--fast"]
                 else:
                     os.environ["GRADLE_OPTS"] = old_gradle_opts
 
+    def test_parse_live_gradle_8_workers_and_task_statuses(self) -> None:
+        raw = "\n".join([
+            "> Task :modules:core:checkKotlinGradlePluginConfigurationErrors SKIPPED",
+            "> Task :modules:core:generateRes UP-TO-DATE",
+            "> Task :modules:api:compileJava FROM-CACHE",
+            "> Task :modules:cli:processResources NO-SOURCE",
+            "> Task :modules:core:compileKotlin",
+            "|.............| 0% INITIALIZING [263ms]",
+            "<======-------> 54% EXECUTING [12s]",
+            "> :modules:app:compileKotlin > Compiling with Kotlin compiler daemon",
+            "> :modules:ui:compileJava",
+            "> IDLE",
+            "> IDLE",
+            "> :modules:core:test > Executing test AppTest",
+            "> IDLE",
+            "> :modules:pack:jar",
+            "> IDLE",
+            "",
+            "",
+        ])
+        parsed = runner.parse_run_output(raw)
+        self.assertEqual(parsed["build"]["phase"], "EXECUTING")
+        self.assertEqual(parsed["build"]["percent"], 54)
+        self.assertEqual(parsed["build"]["elapsed"], "12s")
+        self.assertIsNone(parsed["build"]["outcome"])
+
+        workers = parsed["workers"]
+        self.assertEqual(len(workers), 8)
+        self.assertEqual(parsed["stats"]["activeWorkers"], 4)
+        self.assertEqual(parsed["stats"]["idleWorkers"], 4)
+        self.assertEqual(workers[0]["task"], ":modules:app:compileKotlin")
+        self.assertEqual(workers[0]["detail"], "Compiling with Kotlin compiler daemon")
+        self.assertEqual(workers[2]["state"], "idle")
+
+        by_task = {t["path"]: t for t in parsed["tasks"]}
+        self.assertEqual(by_task[":modules:core:checkKotlinGradlePluginConfigurationErrors"]["status"], "skipped")
+        self.assertEqual(by_task[":modules:core:generateRes"]["status"], "up-to-date")
+        self.assertEqual(by_task[":modules:api:compileJava"]["status"], "from-cache")
+        self.assertEqual(by_task[":modules:cli:processResources"]["status"], "no-source")
+        self.assertEqual(by_task[":modules:core:compileKotlin"]["status"], "executed")
+        self.assertEqual(by_task[":modules:app:compileKotlin"]["status"], "running")
+        self.assertEqual(by_task[":modules:core:compileKotlin"]["module"], ":modules:core")
+
+    def test_parse_completed_gradle_build_summary(self) -> None:
+        raw = "\n".join([
+            "Reusing configuration cache.",
+            "> Task :build",
+            "> Task :modules:core:test UP-TO-DATE",
+            "",
+            "BUILD SUCCESSFUL in 14s",
+            "42 actionable tasks: 12 executed, 20 from cache, 10 up-to-date",
+        ])
+        parsed = runner.parse_run_output(raw)
+        self.assertEqual(parsed["build"]["outcome"], "success")
+        self.assertEqual(parsed["build"]["duration"], "14s")
+        self.assertEqual(parsed["build"]["configCache"], "reused")
+        self.assertEqual(parsed["build"]["percent"], 100)
+        self.assertEqual(len(parsed["workers"]), 0)
+        self.assertIn("42 actionable tasks", parsed["build"]["actionableSummary"])
+
+    def test_parse_plugin_kotlin_java_test_and_jvm_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+            foo_kt = repo / "src" / "main" / "kotlin" / "org" / "example" / "Foo.kt"
+            foo_kt.parent.mkdir(parents=True)
+            foo_kt.write_text("package org.example\nclass Foo\n", encoding="utf-8")
+            app_kt = repo / "src" / "main" / "kotlin" / "com" / "example" / "App.kt"
+            app_kt.parent.mkdir(parents=True)
+            app_kt.write_text("package com.example\nfun main() {}\n", encoding="utf-8")
+            test_kt = repo / "src" / "test" / "kotlin" / "org" / "example" / "AppTest.kt"
+            test_kt.parent.mkdir(parents=True)
+            test_kt.write_text("package org.example\nclass AppTest\n", encoding="utf-8")
+            mod_info = repo / "module-info.java"
+            mod_info.write_text("module demo {}\n", encoding="utf-8")
+
+            raw = "\n".join([
+                "> Task :modules:core:compileKotlin FAILED",
+                f"w: file://{foo_kt}:10:5 Unused variable 'x'.",
+                f"e: file://{foo_kt}:42:13 Unresolved reference 'bar'.",
+                "> Task :modules:api:compileJava FAILED",
+                f"{mod_info}:12: error: module not found: org.foo",
+                "requires org.foo;",
+                "> Task :modules:app:test FAILED",
+                "org.example.AppTest > testLogin() FAILED",
+                "    org.opentest4j.AssertionFailedError: expected 200",
+                "        at org.example.AppTest.testLogin(AppTest.kt:58)",
+                'Exception in thread "main" java.lang.IllegalStateException: Config missing',
+                "\tat java.base/java.util.Objects.requireNonNull(Objects.java:233)",
+                "\tat com.example.AppKt.main(App.kt:27)",
+                "FAILURE: Build failed with an exception.",
+                "* Where:",
+                f"Build file '{repo / 'build.gradle.kts'}' line: 6",
+                "* What went wrong:",
+                "Plugin [id: 'org.example.plugin', version: '2.5', artifact: 'org.example:plugin:2.5'] was not found in any of the following sources:",
+                "- Gradle Central Plugin Repository",
+                "* Try:",
+                "> Run with --stacktrace",
+                "BUILD FAILED in 7s",
+            ])
+
+            parsed = runner.parse_run_output(raw, repo_dir=repo, cwd_dir=repo, kind="gradle")
+            self.assertEqual(parsed["build"]["outcome"], "failed")
+            issues = parsed["issues"]
+            by_kind = {iss["kind"]: iss for iss in issues}
+
+            self.assertEqual(by_kind["plugin"]["title"], "Plugin 'org.example.plugin:2.5' not found")
+            self.assertEqual(by_kind["plugin"]["ref"]["line"], 6)
+            self.assertEqual(by_kind["plugin"]["ref"]["displayPath"], "build.gradle.kts")
+            self.assertTrue(by_kind["plugin"]["ref"]["exists"])
+
+            kt_err = next(iss for iss in issues if iss["kind"] == "kotlin" and iss["severity"] == "error")
+            self.assertEqual(kt_err["ref"]["line"], 42)
+            self.assertEqual(kt_err["ref"]["column"], 13)
+            self.assertEqual(kt_err["task"], ":modules:core:compileKotlin")
+            self.assertTrue(kt_err["ref"]["exists"])
+
+            kt_warn = next(iss for iss in issues if iss["kind"] == "kotlin" and iss["severity"] == "warning")
+            self.assertEqual(kt_warn["ref"]["line"], 10)
+            self.assertEqual(issues[-1]["severity"], "warning")  # errors sorted before warnings
+
+            self.assertEqual(by_kind["java"]["ref"]["line"], 12)
+            self.assertIn("requires org.foo", by_kind["java"]["detail"])
+
+            self.assertEqual(by_kind["test"]["title"], "AppTest > testLogin()")
+            self.assertEqual(by_kind["test"]["ref"]["line"], 58)
+            self.assertEqual(by_kind["test"]["ref"]["displayPath"], "src/test/kotlin/org/example/AppTest.kt")
+            self.assertTrue(by_kind["test"]["ref"]["exists"])
+
+            self.assertEqual(by_kind["jvm"]["ref"]["line"], 27)
+            self.assertEqual(by_kind["jvm"]["ref"]["displayPath"], "src/main/kotlin/com/example/App.kt")
+            self.assertTrue(by_kind["jvm"]["ref"]["exists"])
+
 
 if __name__ == "__main__":
     unittest.main()
