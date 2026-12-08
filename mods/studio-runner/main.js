@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Scrollbar } from "gpui-base";
-import { checking, exec, home, layout, nextCommand, notify, panes, props, run, setShared, settings, spaces, theme, window } from "herdr";
+import { checking, exec, home, layout, nextCommand, notify, panes, props, run, setShared, settings, spaces, terminals, theme, window } from "herdr";
 
 const icon = (name, size = 14) => svg(`mods/studio-runner/icons/${name}.svg`).size(size);
 const stop = (_e, cx) => cx.stop_propagation();
@@ -124,7 +124,7 @@ export default class StudioRunner extends View {
     this.logText = "";
     this.showSecrets = false;
     this.selectedJdk = localStorage.getItem("studio.runner.jdk") || ""; // "" = auto
-    this.openPlace = localStorage.getItem("studio.runner.place") || "down"; // "down" | "tab" | "bg"
+    this.openPlace = localStorage.getItem("studio.runner.place") || "bg"; // "bg" | "down" | "tab"
     this.busy = false;
     this.error = null;
 
@@ -279,6 +279,18 @@ export default class StudioRunner extends View {
     cx.notify();
   }
 
+  keepTerminalWhenLive(termId, place, cx, attempts = 0) {
+    if (!termId || this.closed) return;
+    const hit = terminals().find(x => x.address === termId);
+    if (hit) {
+      if (hit.state === "live") run("terminal.keep", { terminal: termId, place });
+      return;
+    }
+    if (attempts < 20) {
+      cx.timer.after(100, cx => this.keepTerminalWhenLive(termId, place, cx, attempts + 1));
+    }
+  }
+
   startConfig(cfg, mode, cx) {
     if (!cfg || !this.repo || this.closed) return;
     this.error = null;
@@ -293,7 +305,7 @@ export default class StudioRunner extends View {
         const targets = res.compound ? (res.children ?? []) : [res];
         for (const item of targets) {
           if (this.openPlace !== "bg" && item?.terminal) {
-            run("terminal.keep", { terminal: item.terminal, place: this.openPlace });
+            this.keepTerminalWhenLive(item.terminal, this.openPlace, cx);
           }
         }
         if (primary?.runId) {
@@ -301,9 +313,12 @@ export default class StudioRunner extends View {
           this.inspectTab = "logs";
           this.logText = "Starting configuration…";
         }
+        const placeNote = this.openPlace === "down"
+          ? "Opening split console"
+          : (this.openPlace === "tab" ? "Opening tab console" : "Streaming logs in Runner");
         notify({
           title: mode === "profile" ? `Profiling: ${cfg.name}` : `Running: ${cfg.name}`,
-          body: primary?.terminal ? `Terminal ${primary.terminal}` : "Started",
+          body: placeNote,
           level: "info",
         });
         this.refreshRuns(cx, true);
@@ -411,9 +426,9 @@ export default class StudioRunner extends View {
             .child(`JDK: ${shortJdk(this.selectedJdk)}`)
         ))
         .child(this.segGroup(t, [
-          placeBtn("down", "Split ↓", "Open run console split below agent"),
-          placeBtn("tab", "Tab", "Open run console in a new tab"),
-          placeBtn("bg", "Bg", "Run in background without opening a pane"),
+          placeBtn("bg", "Panel", "Stream logs in Runner panel without opening a pane"),
+          placeBtn("down", "Split ↓", "Also open live run console split below agent"),
+          placeBtn("tab", "Tab", "Also open live run console in a new tab"),
         ]))
         .child(this.iconBtn(t, "run-refresh", "refresh", "Refresh configurations and runs", (_e, cx) => this.refreshAll(cx, true)))
         .child(this.iconBtn(t, "run-close", "close", "Hide Runner panel", () => run("studio-tabs.close-bottom"))));
@@ -606,10 +621,14 @@ export default class StudioRunner extends View {
             .child(div().size(6).rounded_full().bg(statusColor))
             .child(div().text_size(10.5).font_medium().text_color(statusColor).child(statusText))))
         .child(h_flex().gap(4).flex_none().items_center()
-          .when(Boolean(r.terminal), el => el.child(this.segGroup(t, [
-            this.segBtn(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" }), `Open ${r.terminal} split below`),
-            this.segBtn(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" }), `Open ${r.terminal} as tab`),
-            this.segBtn(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal }), `Peek ${r.terminal}`),
+          .when(live && Boolean(r.terminal), el => el.child(this.segGroup(t, [
+            this.segBtn(t, "log-split", "Split ↓", false, (_e, cx) => this.keepTerminalWhenLive(r.terminal, "down", cx), `Open ${r.terminal} split below`),
+            this.segBtn(t, "log-tab", "Tab", false, (_e, cx) => this.keepTerminalWhenLive(r.terminal, "tab", cx), `Open ${r.terminal} as tab`),
+            this.segBtn(t, "log-peek", "Peek", false, () => {
+              if (terminals().some(x => x.address === r.terminal && x.state === "live")) {
+                run("terminal.peek", { terminal: r.terminal });
+              }
+            }, `Peek ${r.terminal}`),
           ])))
           .when(live && Boolean(r.jvmPid), el => el.child(this.actionBtn(t, "log-prof", `Profile ${r.jvmPid}`, t.accent, () => {
             setShared("studio.profile.targetPid", r.jvmPid);

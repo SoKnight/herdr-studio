@@ -15,8 +15,10 @@ COLLECT = ROOT / "bin" / "studio-usage-collect"
 class UsageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="herdr-studio-test-"))
+        base_env = dict(os.environ)
+        base_env.pop("HC_TERMINAL_ID", None)
         self.env = {
-            **os.environ,
+            **base_env,
             "HERDR_STUDIO_USAGE_DIR": str(self.tmp / "state"),
             "HERDR_STUDIO_ISOLATION_CONFIG": str(self.tmp / "missing-isolation.json"),
             "HERDR_TERMINAL": "t1",
@@ -120,6 +122,77 @@ class UsageTests(unittest.TestCase):
             "delay": 42,
         })
         self.assertIsNone(by_id["agy"]["isolation"])
+
+    def test_same_cwd_panes_isolated_by_hc_terminal_id_and_fallback(self):
+        shared_cwd = "/tmp/shared-repo"
+
+        # Case A: HC_TERMINAL_ID separates two live agy sessions in the exact same cwd
+        env_t10 = {**self.env, "HC_TERMINAL_ID": "t10"}
+        env_t10.pop("HERDR_TERMINAL", None)
+        payload_a = {
+            "conversation_id": "conv-a",
+            "model": {"display_name": "Model A"},
+            "workspace": {"current_dir": shared_cwd},
+            "context_window": {
+                "total_input_tokens": 120000,
+                "context_window_size": 1000000,
+                "current_usage": {"input_tokens": 5000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 95000},
+            },
+        }
+        subprocess.run([str(HOOK), "agy"], input=json.dumps(payload_a), text=True, capture_output=True, env=env_t10, check=True)
+
+        env_t11 = {**self.env, "HC_TERMINAL_ID": "t11"}
+        env_t11.pop("HERDR_TERMINAL", None)
+        payload_b = {
+            "conversation_id": "conv-b",
+            "model": {"display_name": "Model B"},
+            "workspace": {"current_dir": shared_cwd},
+            "context_window": {
+                "total_input_tokens": 30000,
+                "context_window_size": 1000000,
+                "current_usage": {"input_tokens": 6000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 24000},
+            },
+        }
+        subprocess.run([str(HOOK), "agy"], input=json.dumps(payload_b), text=True, capture_output=True, env=env_t11, check=True)
+
+        panes_ab = json.dumps([
+            {"paneId": "t10", "agent": "agy", "label": "Tab 1", "cwd": shared_cwd},
+            {"paneId": "t11", "agent": "agy", "label": "Tab 2", "cwd": shared_cwd},
+        ])
+        res_ab = subprocess.run([str(COLLECT), "--panes", panes_ab], text=True, capture_output=True, env=self.env, check=True)
+        by_pane_ab = {s["paneId"]: s for s in json.loads(res_ab.stdout)["sessions"]}
+        self.assertEqual(by_pane_ab["t10"]["contextTokens"], 120000)
+        self.assertEqual(by_pane_ab["t11"]["contextTokens"], 30000)
+
+        # Case B: Legacy unbound sessions in same cwd never duplicate and ignore newer 0-token stubs
+        legacy_cwd = "/tmp/legacy-repo"
+        sdir = self.tmp / "state" / "agy" / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        now_ms = int(time.time() * 1000)
+        (sdir / "anon-99999.json").write_text(json.dumps({
+            "provider": "agy", "session_id": "anon-99999", "cwd": legacy_cwd, "model": "M",
+            "context_tokens": 0, "window_tokens": 1000000, "context_pct": 0.0,
+            "turn_cache_hit_pct": None, "updated_at_ms": now_ms, "herdr_terminal": "",
+        }), encoding="utf-8")
+        (sdir / "legacy-1.json").write_text(json.dumps({
+            "provider": "agy", "session_id": "legacy-1", "cwd": legacy_cwd, "model": "M",
+            "context_tokens": 90000, "window_tokens": 1000000, "context_pct": 9.0,
+            "turn_cache_hit_pct": 91.0, "updated_at_ms": now_ms - 1000, "herdr_terminal": "",
+        }), encoding="utf-8")
+        (sdir / "legacy-2.json").write_text(json.dumps({
+            "provider": "agy", "session_id": "legacy-2", "cwd": legacy_cwd, "model": "M",
+            "context_tokens": 45000, "window_tokens": 1000000, "context_pct": 4.5,
+            "turn_cache_hit_pct": 82.0, "updated_at_ms": now_ms - 2000, "herdr_terminal": "",
+        }), encoding="utf-8")
+
+        panes_legacy = json.dumps([
+            {"paneId": "t20", "agent": "agy", "label": "Legacy 1", "cwd": legacy_cwd},
+            {"paneId": "t21", "agent": "agy", "label": "Legacy 2", "cwd": legacy_cwd},
+        ])
+        res_leg = subprocess.run([str(COLLECT), "--panes", panes_legacy], text=True, capture_output=True, env=self.env, check=True)
+        by_pane_leg = {s["paneId"]: s for s in json.loads(res_leg.stdout)["sessions"]}
+        self.assertEqual(by_pane_leg["t20"]["contextTokens"], 90000)
+        self.assertEqual(by_pane_leg["t21"]["contextTokens"], 45000)
 
 
 if __name__ == "__main__":

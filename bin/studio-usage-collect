@@ -403,23 +403,51 @@ def normalize_agent_id(raw: str) -> str:
 def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
     claude_sessions = load_sessions(root / "claude", now_ms)
     agy_sessions = load_sessions(root / "agy", now_ms)
-    out = []
 
-    for p in panes:
+    entries = []
+    for idx, p in enumerate(panes):
         if not isinstance(p, dict):
             continue
         pane_id = str(p.get("paneId") or "")
         agent = normalize_agent_id(str(p.get("agent") or ""))
         if agent not in ("claude", "agy") or not pane_id:
             continue
-        bare_id = pane_id.split("/")[-1]
-        cwd = str(p.get("cwd") or "")
+        entries.append((idx, p, pane_id, pane_id.split("/")[-1], agent, str(p.get("cwd") or "")))
+
+    claimed: set[tuple[str, str]] = set()
+    matched_by_idx: dict[int, dict] = {}
+
+    # Pass 1: exact terminal ID match (prefer candidates with non-zero context tokens)
+    for idx, _p, _pane_id, bare_id, agent, _cwd in entries:
         pool = claude_sessions if agent == "claude" else agy_sessions
+        exact = [s for s in pool if (s.get("herdr_terminal") or "").strip() == bare_id]
+        if not exact:
+            continue
+        cand = next((s for s in exact if (s.get("context_tokens") or 0) > 0), exact[0])
+        matched_by_idx[idx] = cand
+        claimed.add((agent, str(cand.get("session_id") or "")))
 
-        matched = next((s for s in pool if s.get("herdr_terminal") == bare_id), None)
-        if matched is None and cwd:
-            matched = next((s for s in pool if s.get("cwd") == cwd and (now_ms - (s.get("updated_at_ms") or 0) <= MAX_SESSION_AGE_MS)), None)
+    # Pass 2: cwd fallback for unmatched panes without reusing claimed or terminal-bound sessions
+    for idx, _p, _pane_id, _bare_id, agent, cwd in entries:
+        if idx in matched_by_idx or not cwd:
+            continue
+        pool = claude_sessions if agent == "claude" else agy_sessions
+        cands = [
+            s for s in pool
+            if s.get("cwd") == cwd
+            and (now_ms - (s.get("updated_at_ms") or 0) <= MAX_SESSION_AGE_MS)
+            and not (s.get("herdr_terminal") or "").strip()
+            and (agent, str(s.get("session_id") or "")) not in claimed
+        ]
+        if not cands:
+            continue
+        cand = next((s for s in cands if (s.get("context_tokens") or 0) > 0), cands[0])
+        matched_by_idx[idx] = cand
+        claimed.add((agent, str(cand.get("session_id") or "")))
 
+    out = []
+    for idx, p, pane_id, _bare_id, agent, _cwd in entries:
+        matched = matched_by_idx.get(idx)
         if matched is None:
             continue
 

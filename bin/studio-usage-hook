@@ -150,10 +150,11 @@ def append_history(history_path: Path, now_ms: int, windows: dict) -> None:
 
 
 def env_context() -> dict:
+    term = (os.environ.get("HC_TERMINAL_ID") or os.environ.get("HERDR_TERMINAL") or "").strip()
     return {
-        "herdr_terminal": os.environ.get("HERDR_TERMINAL", ""),
-        "herdr_pane": os.environ.get("HERDR_PANE", ""),
-        "herdr_space": os.environ.get("HERDR_SPACE", ""),
+        "herdr_terminal": term,
+        "herdr_pane": os.environ.get("HERDR_PANE", "").strip(),
+        "herdr_space": os.environ.get("HERDR_SPACE", "").strip(),
     }
 
 
