@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""
+Herdr Studio MCP Server (studio-mcp).
+
+Exposes studio-runner and studio-profile operations as Model Context Protocol (MCP)
+tools over JSON-RPC 2.0 stdio so AI coding agents can run configurations, read logs,
+inspect live JVMs, record JFR snapshots, and compare before/after profiling deltas.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "herdr-studio-mcp", "version": "1.0.0"}
+
+
+def bin_path(name: str) -> str:
+    sibling = Path(__file__).resolve().with_name(name)
+    if sibling.is_file():
+        return str(sibling)
+    return name
+
+
+def call_cli(binary: str, args: list[str], timeout: float = 60.0) -> dict:
+    proc = subprocess.run([bin_path(binary), *args], text=True, capture_output=True, timeout=timeout)
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or f"{binary} exited {proc.returncode}").strip()
+        try:
+            err_obj = json.loads(msg)
+            if isinstance(err_obj, dict) and err_obj.get("error"):
+                msg = str(err_obj["error"])
+        except Exception:
+            pass
+        raise RuntimeError(msg)
+    out = proc.stdout.strip()
+    if not out:
+        return {"ok": True}
+    try:
+        return json.loads(out)
+    except Exception:
+        return {"text": out}
+
+
+TOOLS = [
+    {
+        "name": "run_list",
+        "description": "Discover JetBrains (.run.xml / .idea/runConfigurations) and studio-run.toml configurations plus available SDKMAN/system JDKs in a repository.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "Repository root path (defaults to current working directory)."},
+            },
+        },
+    },
+    {
+        "name": "run_start",
+        "description": "Start a run configuration via herdr-core (Gradle, JVM/Ktor, npm/pnpm/bun, shell, or compound). Optionally enable startup JFR profiling.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["config"],
+            "properties": {
+                "repo": {"type": "string", "description": "Repository root path (defaults to current working directory)."},
+                "config": {"type": "string", "description": "Configuration name or ID."},
+                "mode": {"type": "string", "enum": ["run", "profile"], "default": "run"},
+                "profile_event": {"type": "string", "enum": ["cpu", "alloc", "lock", "wall"], "default": "cpu"},
+                "jdk": {"type": "string", "description": "JDK alias (e.g. '21', '21-fx', '25') or JAVA_HOME path."},
+                "args": {"type": "string", "description": "Extra arguments appended to the run command."},
+                "on": {"type": "string", "description": "Optional remote herdr-core machine name."},
+            },
+        },
+    },
+    {
+        "name": "run_stop",
+        "description": "Interrupt (Ctrl+C) or force-kill a running configuration.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string", "description": "runId, terminal address (e.g. run-abc123 or t18), or configuration name."},
+                "force": {"type": "boolean", "default": False, "description": "Send hc kill instead of graceful hc interrupt."},
+            },
+        },
+    },
+    {
+        "name": "run_status",
+        "description": "List active and recent runner executions with terminal addresses, states, exit codes, and child JVM PIDs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "Optional repository path filter."},
+                "on": {"type": "string", "description": "Optional remote herdr-core machine filter."},
+            },
+        },
+    },
+    {
+        "name": "run_logs",
+        "description": "Read recent terminal output from a configuration execution, with ANSI stripping and optional regex grep.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string", "description": "runId, terminal address, or configuration name."},
+                "lines": {"type": "integer", "default": 120, "description": "Number of history lines to read."},
+                "grep": {"type": "string", "description": "Optional case-insensitive regex filter."},
+            },
+        },
+    },
+    {
+        "name": "profile_jvms",
+        "description": "List live local JVM processes and available profiler engines (JFR / async-profiler), tagged with studio-runner metadata.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "profile_record",
+        "description": "Record a timed JFR/asprof snapshot on a live JVM PID and return compact CPU hotspots, allocations, lock contention, GC stats, and flamegraph path.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pid"],
+            "properties": {
+                "pid": {"type": "integer", "description": "Target JVM process ID."},
+                "event": {"type": "string", "enum": ["cpu", "alloc", "lock", "wall"], "default": "cpu"},
+                "duration": {"type": "integer", "default": 15, "description": "Recording duration in seconds."},
+                "engine": {"type": "string", "enum": ["auto", "jfr", "asprof"], "default": "auto"},
+                "label": {"type": "string", "description": "Optional label for identifying baseline/after snapshots."},
+                "run_id": {"type": "string", "description": "Optional studio-runner runId."},
+            },
+        },
+    },
+    {
+        "name": "profile_start",
+        "description": "Start an open-ended JFR profiling session on a live JVM PID; finish it later with profile_stop.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pid"],
+            "properties": {
+                "pid": {"type": "integer", "description": "Target JVM process ID."},
+                "event": {"type": "string", "enum": ["cpu", "alloc", "lock", "wall"], "default": "cpu"},
+                "label": {"type": "string", "description": "Optional label for the snapshot."},
+                "run_id": {"type": "string", "description": "Optional studio-runner runId."},
+            },
+        },
+    },
+    {
+        "name": "profile_stop",
+        "description": "Dump and stop an active profiling session created by profile_start, producing summary.json and flamegraph.html.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": {"type": "string", "description": "Snapshot ID returned by profile_start."},
+            },
+        },
+    },
+    {
+        "name": "profile_list",
+        "description": "List saved profiling snapshots (JFR recordings, thread dumps, heap histograms) with high-level highlights.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 25},
+            },
+        },
+    },
+    {
+        "name": "profile_summary",
+        "description": "Fetch the full structured summary of a profiling snapshot, optionally filtered by package or class substring.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": {"type": "string", "description": "Snapshot ID."},
+                "filter": {"type": "string", "description": "Optional package/class/method substring filter."},
+            },
+        },
+    },
+    {
+        "name": "profile_diff",
+        "description": "Compare two saved profiling snapshots (baseline vs target) and compute deltas for CPU %, allocations, heap, and lock wait time.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["baseline", "target"],
+            "properties": {
+                "baseline": {"type": "string", "description": "Baseline snapshot ID."},
+                "target": {"type": "string", "description": "Target snapshot ID."},
+                "filter": {"type": "string", "description": "Optional package/class filter."},
+            },
+        },
+    },
+    {
+        "name": "jvm_inspect",
+        "description": "Inspect a live JVM PID: live metrics/heap/threads ('metrics'), full thread dump with stack grouping and deadlock check ('thread_dump'), or class heap histogram ('heap_histogram').",
+        "inputSchema": {
+            "type": "object",
+            "required": ["pid"],
+            "properties": {
+                "pid": {"type": "integer", "description": "Target JVM process ID."},
+                "action": {"type": "string", "enum": ["metrics", "thread_dump", "heap_histogram"], "default": "metrics"},
+                "filter": {"type": "string", "description": "Optional package/class filter for heap_histogram."},
+                "label": {"type": "string", "description": "Optional snapshot label."},
+            },
+        },
+    },
+]
+
+
+def execute_tool(name: str, args: dict) -> dict:
+    args = args or {}
+    if name == "run_list":
+        cmd = ["discover"]
+        if args.get("repo"):
+            cmd.extend(["--repo", str(args["repo"])])
+        return call_cli("studio-runner", cmd, timeout=15.0)
+
+    if name == "run_start":
+        cmd = ["start", "--config", str(args["config"])]
+        if args.get("repo"):
+            cmd.extend(["--repo", str(args["repo"])])
+        if args.get("mode"):
+            cmd.extend(["--mode", str(args["mode"])])
+        if args.get("profile_event"):
+            cmd.extend(["--profile-event", str(args["profile_event"])])
+        if args.get("jdk"):
+            cmd.extend(["--jdk", str(args["jdk"])])
+        if args.get("args"):
+            cmd.extend(["--args", str(args["args"])])
+        if args.get("on"):
+            cmd.extend(["--on", str(args["on"])])
+        return call_cli("studio-runner", cmd, timeout=25.0)
+
+    if name == "run_stop":
+        cmd = ["stop", "--target", str(args["target"])]
+        if args.get("force"):
+            cmd.append("--force")
+        return call_cli("studio-runner", cmd, timeout=15.0)
+
+    if name == "run_status":
+        cmd = ["runs"]
+        if args.get("repo"):
+            cmd.extend(["--repo", str(args["repo"])])
+        if args.get("on"):
+            cmd.extend(["--on", str(args["on"])])
+        return call_cli("studio-runner", cmd, timeout=15.0)
+
+    if name == "run_logs":
+        cmd = ["logs", "--target", str(args["target"]), "--strip-ansi", "--json", "--lines", str(args.get("lines", 120))]
+        if args.get("grep"):
+            cmd.extend(["--grep", str(args["grep"])])
+        return call_cli("studio-runner", cmd, timeout=15.0)
+
+    if name == "profile_jvms":
+        return call_cli("studio-profile", ["jvms"], timeout=15.0)
+
+    if name == "profile_record":
+        dur = int(args.get("duration", 15))
+        cmd = ["record", "--pid", str(args["pid"]), "--duration", str(dur)]
+        if args.get("event"):
+            cmd.extend(["--event", str(args["event"])])
+        if args.get("engine"):
+            cmd.extend(["--engine", str(args["engine"])])
+        if args.get("label"):
+            cmd.extend(["--label", str(args["label"])])
+        if args.get("run_id"):
+            cmd.extend(["--run-id", str(args["run_id"])])
+        return call_cli("studio-profile", cmd, timeout=dur + 45.0)
+
+    if name == "profile_start":
+        cmd = ["start", "--pid", str(args["pid"])]
+        if args.get("event"):
+            cmd.extend(["--event", str(args["event"])])
+        if args.get("label"):
+            cmd.extend(["--label", str(args["label"])])
+        if args.get("run_id"):
+            cmd.extend(["--run-id", str(args["run_id"])])
+        return call_cli("studio-profile", cmd, timeout=20.0)
+
+    if name == "profile_stop":
+        return call_cli("studio-profile", ["stop", "--id", str(args["id"])], timeout=60.0)
+
+    if name == "profile_list":
+        cmd = ["list", "--limit", str(args.get("limit", 25))]
+        return call_cli("studio-profile", cmd, timeout=20.0)
+
+    if name == "profile_summary":
+        cmd = ["summary", "--id", str(args["id"])]
+        if args.get("filter"):
+            cmd.extend(["--filter", str(args["filter"])])
+        return call_cli("studio-profile", cmd, timeout=20.0)
+
+    if name == "profile_diff":
+        cmd = ["diff", "--baseline", str(args["baseline"]), "--target", str(args["target"])]
+        if args.get("filter"):
+            cmd.extend(["--filter", str(args["filter"])])
+        return call_cli("studio-profile", cmd, timeout=25.0)
+
+    if name == "jvm_inspect":
+        action = str(args.get("action") or "metrics")
+        pid = str(args["pid"])
+        if action == "thread_dump":
+            cmd = ["thread-dump", "--pid", pid]
+            if args.get("label"):
+                cmd.extend(["--label", str(args["label"])])
+            return call_cli("studio-profile", cmd, timeout=25.0)
+        if action == "heap_histogram":
+            cmd = ["heap-histogram", "--pid", pid]
+            if args.get("filter"):
+                cmd.extend(["--filter", str(args["filter"])])
+            if args.get("label"):
+                cmd.extend(["--label", str(args["label"])])
+            return call_cli("studio-profile", cmd, timeout=30.0)
+        return call_cli("studio-profile", ["metrics", "--pid", pid], timeout=20.0)
+
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def send_message(msg: dict, framed: bool) -> None:
+    payload = json.dumps(msg, ensure_ascii=False)
+    if framed:
+        raw = payload.encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(payload + "\n")
+        sys.stdout.flush()
+
+
+def read_messages():
+    """Yields (message_dict, is_framed) pairs for both NDJSON and Content-Length framing."""
+    buf = sys.stdin.buffer
+    while True:
+        line_b = buf.readline()
+        if not line_b:
+            break
+        line = line_b.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1].strip())
+            while True:
+                hdr = buf.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = buf.read(length)
+            if not body:
+                break
+            yield json.loads(body.decode("utf-8")), True
+        else:
+            yield json.loads(line), False
+
+
+def handle_request(req: dict, framed: bool) -> None:
+    req_id = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized":
+        return
+
+    if req_id is None:
+        return
+
+    try:
+        if method == "initialize":
+            result = {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            tname = params.get("name", "")
+            targs = params.get("arguments") or {}
+            try:
+                data = execute_tool(tname, targs)
+                result = {
+                    "content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False)}],
+                    "isError": False,
+                }
+            except Exception as tool_err:
+                result = {
+                    "content": [{"type": "text", "text": f"Error: {tool_err}"}],
+                    "isError": True,
+                }
+        else:
+            send_message({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}, framed)
+            return
+
+        send_message({"jsonrpc": "2.0", "id": req_id, "result": result}, framed)
+    except Exception as exc:
+        send_message({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}, framed)
+
+
+def main() -> int:
+    for msg, framed in read_messages():
+        if isinstance(msg, dict):
+            handle_request(msg, framed)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

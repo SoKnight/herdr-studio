@@ -55,13 +55,16 @@ mkdir -p "$HERDR_DIR/themes" "$HERDR_DIR/layouts" "$HERDR_DIR/mods" "$BIN_DIR"
 cp "$SCRIPT_DIR/themes/catppuccin-mocha-mauve.json" "$HERDR_DIR/themes/"
 cp "$SCRIPT_DIR/layouts/studio.json" "$SCRIPT_DIR/layouts/studio.svg" "$HERDR_DIR/layouts/"
 
-for mod_name in studio-usage studio-review studio-tabs studio-side; do
+for mod_name in studio-usage studio-review studio-tabs studio-side studio-runner studio-profile; do
   rm -rf "$HERDR_DIR/mods/$mod_name"
   cp -R "$SCRIPT_DIR/mods/$mod_name" "$HERDR_DIR/mods/$mod_name"
 done
 
 install -m 0755 "$SCRIPT_DIR/bin/studio-usage-hook" "$BIN_DIR/studio-usage-hook"
 install -m 0755 "$SCRIPT_DIR/bin/studio-usage-collect" "$BIN_DIR/studio-usage-collect"
+install -m 0755 "$SCRIPT_DIR/bin/studio-runner" "$BIN_DIR/studio-runner"
+install -m 0755 "$SCRIPT_DIR/bin/studio-profile" "$BIN_DIR/studio-profile"
+install -m 0755 "$SCRIPT_DIR/bin/studio-mcp" "$BIN_DIR/studio-mcp"
 
 if [[ "$INSTALL_KEYS" -eq 1 ]]; then
   python3 - "$HERDR_DIR/keys.json" "$SCRIPT_DIR/keys.json" <<'PY'
@@ -118,7 +121,7 @@ fi
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo "==> Running herdr-app check"
-  for mod_name in studio-usage studio-review studio-tabs studio-side; do
+  for mod_name in studio-usage studio-review studio-tabs studio-side studio-runner studio-profile; do
     HERDR_APP_HOME="$HERDR_DIR" herdr-app check "$HERDR_DIR/mods/$mod_name"
   done
 fi
@@ -130,6 +133,8 @@ Done! Next steps:
      herdr-app do layout.switch '{"name":"studio"}'
   2. In Antigravity CLI (agy), enable the statusLine hook once:
      /statusline $BIN_DIR/studio-usage-hook agy
-  3. Optional proxy/profile badges: see docs/isolation.example.json
+  3. Optional MCP server for Runner + Profiler (Claude Code / Antigravity):
+     Register $BIN_DIR/studio-mcp as an MCP stdio server ("herdr-studio")
+  4. Optional proxy/profile badges: see docs/isolation.example.json
      (save to ~/.config/herdr-studio/isolation.json)
 EOF

@@ -1,0 +1,1158 @@
+#!/usr/bin/env python3
+"""
+Herdr Studio JVM Profiler & Inspector (studio-profile).
+
+Wraps JDK Flight Recorder (jcmd / jfr), optional async-profiler (asprof),
+thread dumps, and GC heap histograms into compact JSON summaries and
+self-contained interactive flamegraphs for both the UI and AI agents.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+def state_base() -> Path:
+    custom = os.environ.get("HERDR_STUDIO_STATE_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "herdr-studio"
+
+
+def profiles_root() -> Path:
+    return state_base() / "profiles"
+
+
+def runner_runs_dir() -> Path:
+    return state_base() / "runner" / "runs"
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def atomic_write_json(path: Path, data: dict | list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def find_jdk_tool(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    sdkman_dir = Path(os.environ.get("SDKMAN_DIR", str(Path.home() / ".sdkman"))).expanduser()
+    candidates = [
+        Path(os.environ.get("JAVA_HOME", "")) / "bin" / name if os.environ.get("JAVA_HOME") else None,
+        sdkman_dir / "candidates" / "java" / "current" / "bin" / name,
+    ]
+    java_dir = sdkman_dir / "candidates" / "java"
+    if java_dir.is_dir():
+        for entry in sorted(java_dir.iterdir(), reverse=True):
+            if entry.is_dir() and entry.name != "current":
+                candidates.append(entry / "bin" / name)
+    for c in candidates:
+        if c and c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return None
+
+
+def find_asprof() -> str | None:
+    for cand in (
+        shutil.which("asprof"),
+        str(Path.home() / ".local" / "opt" / "async-profiler" / "bin" / "asprof"),
+        "/opt/async-profiler/bin/asprof",
+    ):
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def run_jcmd(pid: int | str, *args: str, timeout: float = 15.0) -> subprocess.CompletedProcess:
+    jcmd = find_jdk_tool("jcmd")
+    if not jcmd:
+        raise RuntimeError("jcmd was not found in PATH or SDKMAN candidates")
+    return subprocess.run([jcmd, str(pid), *args], text=True, capture_output=True, timeout=timeout)
+
+
+def _runner_pid_map() -> dict[int, dict]:
+    """Best-effort map of live JVM PIDs started by studio-runner."""
+    script = Path(__file__).resolve().with_name("studio-runner")
+    if not script.is_file():
+        return {}
+    try:
+        proc = subprocess.run([str(script), "runs"], text=True, capture_output=True, timeout=5.0)
+        if proc.returncode != 0:
+            return {}
+        runs = json.loads(proc.stdout).get("runs") or []
+        return {
+            int(r["jvmPid"]): r
+            for r in runs
+            if r.get("state") == "live" and r.get("jvmPid")
+        }
+    except Exception:
+        return {}
+
+
+def list_jvms() -> dict:
+    jcmd = find_jdk_tool("jcmd")
+    jfr = find_jdk_tool("jfr")
+    asprof = find_asprof()
+    managed = _runner_pid_map()
+    jvms: list[dict] = []
+
+    if jcmd:
+        try:
+            proc = subprocess.run([jcmd, "-l"], text=True, capture_output=True, timeout=5.0)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if not parts or not parts[0].isdigit():
+                        continue
+                    pid = int(parts[0])
+                    main = parts[1] if len(parts) > 1 else ""
+                    if "jdk.jcmd" in main or "studio-profile" in main:
+                        continue
+                    is_daemon = any(x in main for x in ("GradleDaemon", "GradleWrapperMain", "KotlinCompileDaemon"))
+                    run_meta = managed.get(pid)
+                    jvms.append({
+                        "pid": pid,
+                        "main": main or f"pid {pid}",
+                        "isDaemon": is_daemon,
+                        "runId": run_meta.get("runId") if run_meta else None,
+                        "configName": run_meta.get("configName") if run_meta else None,
+                        "terminal": run_meta.get("terminal") if run_meta else None,
+                    })
+        except Exception:
+            pass
+
+    jvms.sort(key=lambda j: (j["runId"] is None, j["isDaemon"], j["pid"]))
+    return {
+        "version": 1,
+        "engines": {"jfr": bool(jcmd and jfr), "asprof": bool(asprof)},
+        "jvms": jvms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Thread Dump & Heap Histogram Parsers
+# ---------------------------------------------------------------------------
+
+def parse_thread_dump(raw_text: str) -> dict:
+    threads: list[dict] = []
+    deadlocks: list[str] = []
+    states: Counter[str] = Counter()
+    stack_groups: dict[tuple[str, ...], list[str]] = defaultdict(list)
+
+    cur_thread: dict | None = None
+    in_deadlock = False
+    for line in raw_text.splitlines():
+        if "Found one Java-level deadlock" in line or "Java stack information for the threads listed above" in line:
+            in_deadlock = True
+        if in_deadlock and line.strip():
+            deadlocks.append(line.rstrip())
+            continue
+
+        m = re.match(r'^"([^"]+)"\s+#(\d+)', line)
+        if m:
+            if cur_thread is not None:
+                threads.append(cur_thread)
+                if cur_thread["frames"]:
+                    stack_groups[tuple(cur_thread["frames"][:8])].append(cur_thread["name"])
+            state_m = re.search(r'\b(RUNNABLE|WAITING|TIMED_WAITING|BLOCKED|NEW|TERMINATED)\b', line)
+            state = state_m.group(1) if state_m else "UNKNOWN"
+            states[state] += 1
+            cur_thread = {
+                "name": m.group(1),
+                "tid": int(m.group(2)),
+                "daemon": " daemon " in line,
+                "state": state,
+                "frames": [],
+            }
+            continue
+
+        if cur_thread is not None:
+            s_m = re.match(r'^\s+java\.lang\.Thread\.State:\s+(\S+)', line)
+            if s_m:
+                if cur_thread["state"] == "UNKNOWN":
+                    states["UNKNOWN"] = max(0, states["UNKNOWN"] - 1)
+                    states[s_m.group(1)] += 1
+                    cur_thread["state"] = s_m.group(1)
+                continue
+            at_m = re.match(r'^\s+at\s+(.+)$', line)
+            if at_m:
+                cur_thread["frames"].append(at_m.group(1).strip())
+
+    if cur_thread is not None:
+        threads.append(cur_thread)
+        if cur_thread["frames"]:
+            stack_groups[tuple(cur_thread["frames"][:8])].append(cur_thread["name"])
+
+    top_groups = [
+        {"count": len(names), "sampleThreads": names[:4], "topFrames": list(frames)}
+        for frames, names in sorted(stack_groups.items(), key=lambda kv: -len(kv[1]))[:12]
+    ]
+    return {
+        "total": len(threads),
+        "states": dict(states),
+        "deadlockCount": sum(1 for l in deadlocks if "Found one Java-level deadlock" in l),
+        "deadlockLines": deadlocks[:40],
+        "topGroups": top_groups,
+        "threads": threads[:120],
+    }
+
+
+def parse_heap_histogram(raw_text: str, pkg_filter: str | None = None, limit: int = 50) -> dict:
+    classes: list[dict] = []
+    total_instances = 0
+    total_bytes = 0
+
+    for line in raw_text.splitlines():
+        s = line.strip()
+        m = re.match(r'^(\d+):\s+(\d+)\s+(\d+)\s+(.+?)(?:\s+\(.+\))?$', s)
+        if m:
+            instances = int(m.group(2))
+            num_bytes = int(m.group(3))
+            cname = m.group(4).strip()
+            total_instances += instances
+            total_bytes += num_bytes
+            if pkg_filter and pkg_filter.lower() not in cname.lower():
+                continue
+            classes.append({
+                "rank": int(m.group(1)),
+                "className": normalize_class_name(cname),
+                "rawClassName": cname,
+                "instances": instances,
+                "bytes": num_bytes,
+            })
+            continue
+        t_m = re.match(r'^Total\s+(\d+)\s+(\d+)$', s)
+        if t_m:
+            total_instances = int(t_m.group(1))
+            total_bytes = int(t_m.group(2))
+
+    return {
+        "totalInstances": total_instances,
+        "totalBytes": total_bytes,
+        "topClasses": classes[:limit],
+    }
+
+
+def normalize_class_name(raw: str) -> str:
+    primitives = {
+        "B": "byte", "C": "char", "D": "double", "F": "float",
+        "I": "int", "J": "long", "S": "short", "Z": "boolean",
+    }
+    dims = 0
+    cur = raw.strip()
+    while cur.startswith("["):
+        dims += 1
+        cur = cur[1:]
+    if cur.startswith("L") and cur.endswith(";"):
+        cur = cur[1:-1].replace("/", ".")
+    elif len(cur) == 1 and cur in primitives:
+        cur = primitives[cur]
+    else:
+        cur = cur.replace("/", ".")
+    return cur + "[]" * dims
+
+
+def collect_live_metrics(pid: int) -> dict:
+    ps_info = {"cpuPct": None, "memPct": None, "rssMb": None, "elapsed": None, "state": "unknown"}
+    proc = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "%cpu=,%mem=,rss=,etime="],
+        text=True, capture_output=True, timeout=3.0,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        parts = proc.stdout.strip().split()
+        if len(parts) >= 4:
+            ps_info = {
+                "cpuPct": float(parts[0].replace(",", ".")),
+                "memPct": float(parts[1].replace(",", ".")),
+                "rssMb": round(int(parts[2]) / 1024.0, 1),
+                "elapsed": parts[3],
+                "state": "alive",
+            }
+    else:
+        ps_info["state"] = "dead"
+
+    uptime_sec = None
+    heap_summary = ""
+    threads = {"total": 0, "states": {}, "deadlockCount": 0}
+    if ps_info["state"] == "alive":
+        try:
+            up = run_jcmd(pid, "VM.uptime", timeout=4.0)
+            m = re.search(r'([\d.]+)\s*s', up.stdout)
+            if m:
+                uptime_sec = round(float(m.group(1)), 1)
+        except Exception:
+            pass
+        try:
+            hp = run_jcmd(pid, "GC.heap_info", timeout=4.0)
+            heap_lines = [l.strip() for l in hp.stdout.splitlines()[1:] if l.strip()]
+            heap_summary = " | ".join(heap_lines[:3])
+        except Exception:
+            pass
+        try:
+            td = run_jcmd(pid, "Thread.print", timeout=6.0)
+            parsed_td = parse_thread_dump(td.stdout)
+            threads = {
+                "total": parsed_td["total"],
+                "states": parsed_td["states"],
+                "deadlockCount": parsed_td["deadlockCount"],
+            }
+        except Exception:
+            pass
+
+    return {
+        "version": 1,
+        "pid": pid,
+        "ps": ps_info,
+        "uptimeSec": uptime_sec,
+        "heapSummary": heap_summary,
+        "threads": threads,
+        "collectedAtMs": int(time.time() * 1000),
+    }
+
+
+# ---------------------------------------------------------------------------
+# JFR JSON Aggregation & Self-Contained Flamegraph Generator
+# ---------------------------------------------------------------------------
+
+def _fmt_frame(frame: dict) -> str:
+    method = frame.get("method") or {}
+    if not method:
+        return frame.get("type") or "<unknown>"
+    t = method.get("type") or {}
+    cls_raw = t.get("name") or ""
+    cls_name = cls_raw.replace("/", ".")
+    if "." in cls_name:
+        pkg, simple = cls_name.rsplit(".", 1)
+        cls_short = f"{pkg}.{simple}" if len(pkg) <= 24 else f"{'.'.join(p[0] for p in pkg.split('.')[:-1])}.{pkg.split('.')[-1]}.{simple}"
+    else:
+        cls_short = cls_name
+    mname = method.get("name") or "<method>"
+    line = frame.get("lineNumber")
+    return f"{cls_short}.{mname}:{line}" if isinstance(line, int) and line > 0 else f"{cls_short}.{mname}"
+
+
+def _fmt_method_key(frame: dict) -> str:
+    method = frame.get("method") or {}
+    if not method:
+        return frame.get("type") or "<unknown>"
+    t = method.get("type") or {}
+    cls_name = (t.get("name") or "").replace("/", ".")
+    mname = method.get("name") or "<method>"
+    return f"{cls_name}.{mname}" if cls_name else mname
+
+
+def aggregate_jfr_json(jfr_doc: dict, pkg_filter: str | None = None) -> tuple[dict, dict[str, int]]:
+    events = ((jfr_doc.get("recording") or {}).get("events")) or jfr_doc.get("events") or []
+
+    cpu_self: Counter[str] = Counter()
+    cpu_total: Counter[str] = Counter()
+    cpu_stacks: Counter[str] = Counter()
+    alloc_classes_bytes: Counter[str] = Counter()
+    alloc_classes_count: Counter[str] = Counter()
+    alloc_sites_bytes: Counter[str] = Counter()
+    locks_duration_ms: defaultdict[str, float] = defaultdict(float)
+    locks_count: Counter[str] = Counter()
+    gc_count = 0
+    gc_pause_ms = 0.0
+    max_heap_used_mb = 0.0
+    cpu_loads: list[float] = []
+    total_cpu_samples = 0
+
+    for ev in events:
+        etype = ev.get("type") or ""
+        vals = ev.get("values") or {}
+
+        if etype in ("jdk.ExecutionSample", "jdk.NativeMethodSample"):
+            st = vals.get("stackTrace") or {}
+            frames = st.get("frames") or []
+            if not frames:
+                continue
+            # JFR stackTrace frames are top-of-stack first (index 0 = leaf/self).
+            root_to_leaf = [_fmt_method_key(f) for f in reversed(frames)]
+            if pkg_filter and not any(pkg_filter.lower() in f.lower() for f in root_to_leaf):
+                continue
+            total_cpu_samples += 1
+            leaf = root_to_leaf[-1]
+            cpu_self[leaf] += 1
+            seen_in_stack: set[str] = set()
+            for fn in root_to_leaf:
+                if fn not in seen_in_stack:
+                    cpu_total[fn] += 1
+                    seen_in_stack.add(fn)
+            stack_key = ";".join(root_to_leaf[-24:])
+            cpu_stacks[stack_key] += 1
+
+        elif etype in ("jdk.ObjectAllocationInNewTLAB", "jdk.ObjectAllocationOutsideTLAB", "jdk.ObjectAllocationSample"):
+            obj_cls = (vals.get("objectClass") or {}).get("name") or ""
+            cname = normalize_class_name(obj_cls) if obj_cls else "<unknown>"
+            if pkg_filter and pkg_filter.lower() not in cname.lower():
+                st_frames = (vals.get("stackTrace") or {}).get("frames") or []
+                if not any(pkg_filter.lower() in _fmt_method_key(f).lower() for f in st_frames):
+                    continue
+            size = vals.get("allocationSize") or vals.get("tlabSize") or vals.get("weight") or 0
+            try:
+                size_int = int(size)
+            except Exception:
+                size_int = 0
+            alloc_classes_bytes[cname] += size_int
+            alloc_classes_count[cname] += 1
+            frames = (vals.get("stackTrace") or {}).get("frames") or []
+            if frames:
+                site = _fmt_method_key(frames[0])
+                alloc_sites_bytes[site] += size_int
+
+        elif etype == "jdk.JavaMonitorEnter":
+            monitor = ((vals.get("monitorClass") or {}).get("name") or "<monitor>")
+            cname = normalize_class_name(monitor)
+            dur = vals.get("duration")
+            dur_ms = _parse_jfr_duration_ms(dur)
+            frames = (vals.get("stackTrace") or {}).get("frames") or []
+            site = _fmt_method_key(frames[0]) if frames else ""
+            key = f"{cname} @ {site}" if site else cname
+            if pkg_filter and pkg_filter.lower() not in key.lower():
+                continue
+            locks_duration_ms[key] += dur_ms
+            locks_count[key] += 1
+
+        elif etype == "jdk.GarbageCollection":
+            gc_count += 1
+            gc_pause_ms += _parse_jfr_duration_ms(vals.get("duration"))
+
+        elif etype == "jdk.GCHeapSummary":
+            used = vals.get("heapUsed")
+            if isinstance(used, (int, float)):
+                max_heap_used_mb = max(max_heap_used_mb, used / (1024.0 * 1024.0))
+
+        elif etype == "jdk.CPULoad":
+            jvm_u = vals.get("jvmUser")
+            jvm_s = vals.get("jvmSystem")
+            if isinstance(jvm_u, (int, float)) or isinstance(jvm_s, (int, float)):
+                cpu_loads.append((float(jvm_u or 0.0) + float(jvm_s or 0.0)) * 100.0)
+
+    denom = max(1, total_cpu_samples)
+    top_self = [
+        {"method": m, "samples": c, "pct": round(c * 100.0 / denom, 2)}
+        for m, c in cpu_self.most_common(25)
+    ]
+    top_total = [
+        {"method": m, "samples": c, "pct": round(c * 100.0 / denom, 2)}
+        for m, c in cpu_total.most_common(25)
+    ]
+    hot_paths = [
+        {"stack": s, "samples": c, "pct": round(c * 100.0 / denom, 2)}
+        for s, c in cpu_stacks.most_common(12)
+    ]
+    alloc_total_bytes = max(1, sum(alloc_classes_bytes.values()))
+    top_alloc_classes = [
+        {
+            "className": c,
+            "bytes": b,
+            "mb": round(b / (1024.0 * 1024.0), 2),
+            "pct": round(b * 100.0 / alloc_total_bytes, 2),
+            "events": alloc_classes_count[c],
+        }
+        for c, b in alloc_classes_bytes.most_common(25)
+    ]
+    top_alloc_sites = [
+        {"method": m, "bytes": b, "mb": round(b / (1024.0 * 1024.0), 2), "pct": round(b * 100.0 / alloc_total_bytes, 2)}
+        for m, b in alloc_sites_bytes.most_common(20)
+    ]
+    top_locks = [
+        {"monitor": k, "count": locks_count[k], "waitMs": round(locks_duration_ms[k], 2)}
+        for k, _ in sorted(locks_duration_ms.items(), key=lambda kv: -kv[1])[:20]
+    ]
+
+    highlights: list[str] = []
+    if top_self:
+        highlights.append(f"CPU hotspot: {top_self[0]['method']} ({top_self[0]['pct']}% self, {top_self[0]['samples']} samples)")
+    if top_alloc_classes:
+        highlights.append(f"Top allocation: {top_alloc_classes[0]['className']} ({top_alloc_classes[0]['mb']} MB, {top_alloc_classes[0]['pct']}%)")
+    if top_locks and top_locks[0]["waitMs"] > 0:
+        highlights.append(f"Top lock contention: {top_locks[0]['monitor']} ({top_locks[0]['waitMs']} ms across {top_locks[0]['count']} waits)")
+    if gc_count > 0:
+        highlights.append(f"GC: {gc_count} collections, {round(gc_pause_ms, 1)} ms total duration, peak heap {round(max_heap_used_mb, 1)} MB")
+
+    summary = {
+        "cpu": {
+            "totalSamples": total_cpu_samples,
+            "avgJvmCpuPct": round(sum(cpu_loads) / len(cpu_loads), 1) if cpu_loads else None,
+            "topSelf": top_self,
+            "topTotal": top_total,
+            "hotPaths": hot_paths,
+        },
+        "alloc": {
+            "totalBytes": sum(alloc_classes_bytes.values()),
+            "topClasses": top_alloc_classes,
+            "topSites": top_alloc_sites,
+        },
+        "locks": {
+            "totalEvents": sum(locks_count.values()),
+            "totalWaitMs": round(sum(locks_duration_ms.values()), 2),
+            "topContended": top_locks,
+        },
+        "gc": {
+            "collections": gc_count,
+            "totalDurationMs": round(gc_pause_ms, 2),
+            "peakHeapUsedMb": round(max_heap_used_mb, 2),
+        },
+        "highlights": highlights,
+    }
+    return summary, dict(cpu_stacks)
+
+
+def _parse_jfr_duration_ms(val) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if not isinstance(val, str):
+        return 0.0
+    s = val.strip()
+    if s.startswith("PT") and s.endswith("S"):
+        try:
+            return float(s[2:-1]) * 1000.0
+        except Exception:
+            return 0.0
+    m = re.match(r'^([\d.]+)\s*(ns|us|ms|s)$', s)
+    if m:
+        num = float(m.group(1))
+        unit = m.group(2)
+        if unit == "ns":
+            return num / 1_000_000.0
+        if unit == "us":
+            return num / 1_000.0
+        if unit == "ms":
+            return num
+        if unit == "s":
+            return num * 1000.0
+    return 0.0
+
+
+def build_flamegraph_html(title: str, collapsed: dict[str, int]) -> str:
+    """Builds a zero-dependency interactive Catppuccin Mocha flamegraph HTML file."""
+    root_node: dict = {"name": "all", "value": 0, "children": {}}
+
+    for stack_str, count in collapsed.items():
+        if count <= 0:
+            continue
+        root_node["value"] += count
+        cur = root_node
+        for frame in stack_str.split(";"):
+            ch = cur["children"].get(frame)
+            if ch is None:
+                ch = {"name": frame, "value": 0, "children": {}}
+                cur["children"][frame] = ch
+            ch["value"] += count
+            cur = ch
+
+    def to_compact(node: dict) -> dict:
+        children = [to_compact(c) for c in sorted(node["children"].values(), key=lambda x: -x["value"])]
+        out = {"n": node["name"], "v": node["value"]}
+        if children:
+            out["c"] = children
+        return out
+
+    tree_json = json.dumps(to_compact(root_node), ensure_ascii=False)
+    safe_title = html.escape(title)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{safe_title} — Herdr Studio Flamegraph</title>
+<style>
+  :root {{ --bg:#181825; --panel:#1e1e2e; --border:#313244; --fg:#cdd6f4; --dim:#a6adc8; --accent:#cba6f7; }}
+  * {{ box-sizing:border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }}
+  body {{ margin:0; padding:16px; background:var(--bg); color:var(--fg); }}
+  header {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; padding:10px 14px; background:var(--panel); border:1px solid var(--border); border-radius:10px; }}
+  h1 {{ margin:0; font-size:15px; font-weight:600; }}
+  .controls {{ display:flex; gap:8px; align-items:center; }}
+  input {{ background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:12px; width:240px; }}
+  button {{ background:#313244; color:var(--fg); border:1px solid #45475a; border-radius:6px; padding:5px 10px; font-size:12px; cursor:pointer; }}
+  button:hover {{ border-color:var(--accent); }}
+  #info {{ font-size:12px; color:var(--dim); margin-bottom:8px; min-height:18px; }}
+  #canvas {{ width:100%; overflow-x:auto; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; }}
+  .frame {{ cursor:pointer; stroke:#181825; stroke-width:1; }}
+  .frame:hover {{ opacity:0.86; stroke:#cdd6f4; }}
+  .lbl {{ pointer-events:none; font-size:11px; fill:#11111b; font-weight:500; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>{safe_title}</h1>
+  <div class="controls">
+    <input id="search" type="search" placeholder="Filter package or method...">
+    <button id="reset">Reset Zoom</button>
+  </div>
+</header>
+<div id="info">Hover a frame to inspect samples; click a frame to zoom in.</div>
+<div id="canvas"><svg id="svg"></svg></div>
+<script>
+const TREE = {tree_json};
+let focusNode = TREE;
+let query = "";
+const H = 20;
+function maxDepth(n) {{
+  if (!n.c || !n.c.length) return 1;
+  let m = 0;
+  for (const ch of n.c) m = Math.max(m, maxDepth(ch));
+  return 1 + m;
+}}
+function colorFor(name, match) {{
+  if (query && match) return "#cba6f7";
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  if (query && !match) return "#45475a";
+  const palette = ["#f38ba8","#fab387","#f9e2af","#a6e3a1","#94e2d5","#89b4fa","#b4befe"];
+  return palette[h % palette.length];
+}}
+function render() {{
+  const svg = document.getElementById("svg");
+  const W = Math.max(900, document.getElementById("canvas").clientWidth - 26);
+  const depth = maxDepth(focusNode);
+  const totalH = (depth + 1) * H;
+  svg.setAttribute("width", W);
+  svg.setAttribute("height", totalH);
+  svg.innerHTML = "";
+  const total = Math.max(1, focusNode.v);
+  function draw(node, x, w, lvl) {{
+    if (w < 1.2) return;
+    const y = totalH - (lvl + 1) * H;
+    const match = !query || node.n.toLowerCase().includes(query);
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    rect.setAttribute("x", x);
+    rect.setAttribute("y", y);
+    rect.setAttribute("width", Math.max(1, w - 0.5));
+    rect.setAttribute("height", H - 1);
+    rect.setAttribute("rx", 3);
+    rect.setAttribute("class", "frame");
+    rect.setAttribute("fill", colorFor(node.n, match));
+    rect.addEventListener("mouseenter", () => {{
+      const pct = ((node.v * 100) / TREE.v).toFixed(2);
+      document.getElementById("info").textContent = `${{node.n}} — ${{node.v}} samples (${{pct}}% of total)`;
+    }});
+    rect.addEventListener("click", () => {{ focusNode = node; render(); }});
+    svg.appendChild(rect);
+    if (w > 46) {{
+      const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      txt.setAttribute("x", x + 4);
+      txt.setAttribute("y", y + 13);
+      txt.setAttribute("class", "lbl");
+      const maxChars = Math.floor((w - 8) / 6.5);
+      txt.textContent = node.n.length > maxChars ? node.n.slice(0, Math.max(1, maxChars - 1)) + "…" : node.n;
+      svg.appendChild(txt);
+    }}
+    let cx = x;
+    for (const ch of (node.c || [])) {{
+      const cw = (ch.v / Math.max(1, node.v)) * w;
+      draw(ch, cx, cw, lvl + 1);
+      cx += cw;
+    }}
+  }}
+  draw(focusNode, 0, W, 0);
+}}
+document.getElementById("search").addEventListener("input", e => {{ query = e.target.value.trim().toLowerCase(); render(); }});
+document.getElementById("reset").addEventListener("click", () => {{ focusNode = TREE; render(); }});
+window.addEventListener("resize", render);
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def parse_jfr_file_to_summary(jfr_path: Path, title: str, pkg_filter: str | None = None) -> tuple[dict, str]:
+    jfr_bin = find_jdk_tool("jfr")
+    if not jfr_bin:
+        raise RuntimeError("jfr tool was not found in PATH or SDKMAN candidates")
+    events_filter = ",".join([
+        "jdk.ExecutionSample",
+        "jdk.NativeMethodSample",
+        "jdk.ObjectAllocationInNewTLAB",
+        "jdk.ObjectAllocationOutsideTLAB",
+        "jdk.ObjectAllocationSample",
+        "jdk.JavaMonitorEnter",
+        "jdk.GarbageCollection",
+        "jdk.GCHeapSummary",
+        "jdk.CPULoad",
+    ])
+    proc = subprocess.run(
+        [jfr_bin, "print", "--json", "--stack-depth", "24", "--events", events_filter, str(jfr_path)],
+        text=True, capture_output=True, timeout=60.0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"jfr print exited {proc.returncode}")
+    doc = json.loads(proc.stdout)
+    summary, collapsed = aggregate_jfr_json(doc, pkg_filter=pkg_filter)
+    flame_html = build_flamegraph_html(title, collapsed)
+    return summary, flame_html
+
+
+# ---------------------------------------------------------------------------
+# Snapshot Lifecycle & Diffing
+# ---------------------------------------------------------------------------
+
+def finalize_jfr_snapshot_if_ready(snap_dir: Path) -> dict | None:
+    meta_path = snap_dir / "meta.json"
+    summary_path = snap_dir / "summary.json"
+    meta = read_json(meta_path, None)
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("kind", "jfr") == "jfr" and not summary_path.is_file():
+        jfr_path = Path(meta.get("jfrPath") or (snap_dir / "recording.jfr"))
+        if jfr_path.is_file() and jfr_path.stat().st_size > 0:
+            try:
+                title = f"{meta.get('configName') or meta.get('main') or meta['id']} ({meta.get('event') or 'cpu'})"
+                summary, flame_html = parse_jfr_file_to_summary(jfr_path, title)
+                flame_path = snap_dir / "flamegraph.html"
+                atomic_write_text(flame_path, flame_html)
+                meta["status"] = "ready"
+                meta["flamegraphPath"] = str(flame_path)
+                meta["sizeBytes"] = jfr_path.stat().st_size
+                meta["completedAtMs"] = int(time.time() * 1000)
+                atomic_write_json(meta_path, meta)
+                atomic_write_json(summary_path, summary)
+            except Exception:
+                pass
+    return meta
+
+
+def list_snapshots(limit: int = 25) -> dict:
+    root = profiles_root()
+    items: list[dict] = []
+    if root.is_dir():
+        for d in sorted(root.iterdir()):
+            if not d.is_dir():
+                continue
+            meta = finalize_jfr_snapshot_if_ready(d)
+            if not meta:
+                continue
+            summary = read_json(d / "summary.json", {})
+            item = dict(meta)
+            item["highlights"] = summary.get("highlights") or []
+            if "cpu" in summary:
+                item["totalSamples"] = summary["cpu"].get("totalSamples")
+                item["avgCpuPct"] = summary["cpu"].get("avgJvmCpuPct")
+            if "alloc" in summary:
+                item["totalAllocBytes"] = summary["alloc"].get("totalBytes")
+            if "threads" in summary and isinstance(summary["threads"], dict):
+                item["threadCount"] = summary["threads"].get("total")
+                item["deadlockCount"] = summary["threads"].get("deadlockCount")
+            if "heap" in summary and isinstance(summary["heap"], dict):
+                item["heapBytes"] = summary["heap"].get("totalBytes")
+            items.append(item)
+
+    items.sort(key=lambda s: -(s.get("createdAtMs") or 0))
+    return {"version": 1, "snapshots": items[:limit]}
+
+
+def filter_summary(summary: dict, pkg_filter: str | None) -> dict:
+    if not pkg_filter:
+        return summary
+    q = pkg_filter.lower()
+    out = json.loads(json.dumps(summary))
+    if "cpu" in out:
+        for k in ("topSelf", "topTotal"):
+            out["cpu"][k] = [r for r in out["cpu"].get(k, []) if q in (r.get("method") or "").lower()]
+        out["cpu"]["hotPaths"] = [r for r in out["cpu"].get("hotPaths", []) if q in (r.get("stack") or "").lower()]
+    if "alloc" in out:
+        out["alloc"]["topClasses"] = [r for r in out["alloc"].get("topClasses", []) if q in (r.get("className") or "").lower()]
+        out["alloc"]["topSites"] = [r for r in out["alloc"].get("topSites", []) if q in (r.get("method") or "").lower()]
+    if "locks" in out:
+        out["locks"]["topContended"] = [r for r in out["locks"].get("topContended", []) if q in (r.get("monitor") or "").lower()]
+    if "heap" in out:
+        out["heap"]["topClasses"] = [r for r in out["heap"].get("topClasses", []) if q in (r.get("className") or "").lower()]
+    return out
+
+
+def diff_snapshots(baseline_id: str, target_id: str, pkg_filter: str | None = None) -> dict:
+    root = profiles_root()
+    base_dir = root / baseline_id
+    targ_dir = root / target_id
+    finalize_jfr_snapshot_if_ready(base_dir)
+    finalize_jfr_snapshot_if_ready(targ_dir)
+    base_meta = read_json(base_dir / "meta.json", None)
+    targ_meta = read_json(targ_dir / "meta.json", None)
+    if not base_meta or not targ_meta:
+        raise RuntimeError("Baseline or target snapshot not found")
+
+    base_sum = filter_summary(read_json(base_dir / "summary.json", {}), pkg_filter)
+    targ_sum = filter_summary(read_json(targ_dir / "summary.json", {}), pkg_filter)
+
+    def delta_table(rows_a: list[dict], rows_b: list[dict], key_field: str, val_field: str, limit: int = 20) -> list[dict]:
+        map_a = {r[key_field]: r.get(val_field, 0) for r in rows_a if key_field in r}
+        map_b = {r[key_field]: r.get(val_field, 0) for r in rows_b if key_field in r}
+        keys = set(map_a) | set(map_b)
+        merged = []
+        for k in keys:
+            a = map_a.get(k, 0)
+            b = map_b.get(k, 0)
+            d = round(b - a, 2) if isinstance(b, float) or isinstance(a, float) else (b - a)
+            if d == 0:
+                continue
+            merged.append({"key": k, "before": a, "after": b, "delta": d})
+        merged.sort(key=lambda x: -abs(x["delta"]))
+        return merged[:limit]
+
+    cpu_deltas = delta_table(
+        (base_sum.get("cpu") or {}).get("topSelf", []),
+        (targ_sum.get("cpu") or {}).get("topSelf", []),
+        "method", "pct",
+    )
+    alloc_deltas = delta_table(
+        (base_sum.get("alloc") or {}).get("topClasses", []),
+        (targ_sum.get("alloc") or {}).get("topClasses", []),
+        "className", "bytes",
+    )
+    heap_deltas = delta_table(
+        (base_sum.get("heap") or {}).get("topClasses", []),
+        (targ_sum.get("heap") or {}).get("topClasses", []),
+        "className", "bytes",
+    )
+    lock_deltas = delta_table(
+        (base_sum.get("locks") or {}).get("topContended", []),
+        (targ_sum.get("locks") or {}).get("topContended", []),
+        "monitor", "waitMs",
+    )
+
+    return {
+        "version": 1,
+        "baseline": base_meta,
+        "target": targ_meta,
+        "cpuPctDeltas": cpu_deltas,
+        "allocByteDeltas": alloc_deltas,
+        "heapByteDeltas": heap_deltas,
+        "lockMsDeltas": lock_deltas,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+def cmd_jvms(_args: argparse.Namespace) -> int:
+    print(json.dumps(list_jvms(), ensure_ascii=False))
+    return 0
+
+
+def cmd_metrics(args: argparse.Namespace) -> int:
+    print(json.dumps(collect_live_metrics(args.pid), ensure_ascii=False))
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    snap_id = f"prof-{uuid.uuid4().hex[:8]}"
+    snap_dir = profiles_root() / snap_id
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    jfr_path = snap_dir / "recording.jfr"
+    rec_name = f"studio_{snap_id}"
+
+    asprof = find_asprof() if args.engine in ("auto", "asprof") else None
+    used_engine = "asprof" if (asprof and args.engine == "asprof") else "jfr"
+
+    meta = {
+        "id": snap_id,
+        "kind": "jfr",
+        "pid": args.pid,
+        "runId": args.run_id,
+        "label": args.label or "",
+        "event": args.event,
+        "engine": used_engine,
+        "durationSec": args.duration,
+        "status": "recording",
+        "createdAtMs": int(time.time() * 1000),
+        "jfrPath": str(jfr_path),
+    }
+    atomic_write_json(snap_dir / "meta.json", meta)
+
+    if used_engine == "asprof" and asprof:
+        proc = subprocess.run(
+            [asprof, "-d", str(args.duration), "-e", args.event, "-o", "jfr", "-f", str(jfr_path), str(args.pid)],
+            text=True, capture_output=True, timeout=args.duration + 15,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout).strip() or f"asprof exited {proc.returncode}")
+    else:
+        proc = run_jcmd(
+            args.pid,
+            "JFR.start",
+            f"name={rec_name}",
+            "settings=profile",
+            f"duration={args.duration}s",
+            f"filename={jfr_path}",
+            timeout=10.0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout).strip() or f"JFR.start exited {proc.returncode}")
+
+        deadline = time.time() + args.duration + 8.0
+        while time.time() < deadline:
+            time.sleep(0.5)
+            chk = run_jcmd(args.pid, "JFR.check", f"name={rec_name}", timeout=5.0)
+            out_low = (chk.stdout or "").lower()
+            if jfr_path.is_file() and jfr_path.stat().st_size > 0 and ("stopped" in out_low or "could not find" in out_low or f"recording: {rec_name}" not in out_low):
+                break
+
+    if not jfr_path.is_file() or jfr_path.stat().st_size == 0:
+        raise RuntimeError(f"JFR recording was not written to {jfr_path}")
+
+    summary, flame_html = parse_jfr_file_to_summary(jfr_path, f"PID {args.pid} ({args.event})")
+    flame_path = snap_dir / "flamegraph.html"
+    atomic_write_text(flame_path, flame_html)
+    meta["status"] = "ready"
+    meta["flamegraphPath"] = str(flame_path)
+    meta["sizeBytes"] = jfr_path.stat().st_size
+    meta["completedAtMs"] = int(time.time() * 1000)
+    atomic_write_json(snap_dir / "meta.json", meta)
+    atomic_write_json(snap_dir / "summary.json", summary)
+
+    print(json.dumps({"ok": True, "snapshot": meta, "summary": summary}, ensure_ascii=False))
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    snap_id = f"prof-{uuid.uuid4().hex[:8]}"
+    snap_dir = profiles_root() / snap_id
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    jfr_path = snap_dir / "recording.jfr"
+    rec_name = f"studio_{snap_id}"
+
+    proc = run_jcmd(args.pid, "JFR.start", f"name={rec_name}", "settings=profile", timeout=10.0)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"JFR.start exited {proc.returncode}")
+
+    meta = {
+        "id": snap_id,
+        "kind": "jfr",
+        "recordingName": rec_name,
+        "pid": args.pid,
+        "runId": args.run_id,
+        "label": args.label or "",
+        "event": args.event,
+        "engine": "jfr",
+        "status": "recording",
+        "createdAtMs": int(time.time() * 1000),
+        "jfrPath": str(jfr_path),
+    }
+    atomic_write_json(snap_dir / "meta.json", meta)
+    print(json.dumps({"ok": True, "snapshot": meta}, ensure_ascii=False))
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    snap_dir = profiles_root() / args.id
+    meta_path = snap_dir / "meta.json"
+    meta = read_json(meta_path, None)
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"Snapshot not found: {args.id}")
+    pid = meta.get("pid")
+    rec_name = meta.get("recordingName") or f"studio_{args.id}"
+    jfr_path = Path(meta.get("jfrPath") or (snap_dir / "recording.jfr"))
+    if pid:
+        dump_p = run_jcmd(pid, "JFR.dump", f"name={rec_name}", f"filename={jfr_path}", timeout=20.0)
+        if dump_p.returncode != 0:
+            raise RuntimeError((dump_p.stderr or dump_p.stdout).strip() or f"JFR.dump exited {dump_p.returncode}")
+        run_jcmd(pid, "JFR.stop", f"name={rec_name}", timeout=8.0)
+
+    if not jfr_path.is_file() or jfr_path.stat().st_size == 0:
+        raise RuntimeError(f"JFR recording was not written to {jfr_path}")
+
+    summary, flame_html = parse_jfr_file_to_summary(jfr_path, f"PID {pid} ({meta.get('event') or 'cpu'})")
+    flame_path = snap_dir / "flamegraph.html"
+    atomic_write_text(flame_path, flame_html)
+    meta["status"] = "ready"
+    meta["flamegraphPath"] = str(flame_path)
+    meta["sizeBytes"] = jfr_path.stat().st_size
+    meta["completedAtMs"] = int(time.time() * 1000)
+    atomic_write_json(meta_path, meta)
+    atomic_write_json(snap_dir / "summary.json", summary)
+
+    print(json.dumps({"ok": True, "snapshot": meta, "summary": summary}, ensure_ascii=False))
+    return 0
+
+
+def cmd_thread_dump(args: argparse.Namespace) -> int:
+    proc = run_jcmd(args.pid, "Thread.print", timeout=10.0)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"Thread.print exited {proc.returncode}")
+    snap_id = f"td-{uuid.uuid4().hex[:8]}"
+    snap_dir = profiles_root() / snap_id
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(snap_dir / "threads.txt", proc.stdout)
+    parsed = parse_thread_dump(proc.stdout)
+    highlights = [f"Threads: {parsed['total']} ({', '.join(f'{k}={v}' for k, v in sorted(parsed['states'].items()))})"]
+    if parsed["deadlockCount"] > 0:
+        highlights.insert(0, f"DEADLOCK DETECTED: {parsed['deadlockCount']}")
+    summary = {"threads": parsed, "highlights": highlights}
+    meta = {
+        "id": snap_id,
+        "kind": "threads",
+        "pid": args.pid,
+        "label": args.label or "",
+        "status": "ready",
+        "createdAtMs": int(time.time() * 1000),
+        "completedAtMs": int(time.time() * 1000),
+    }
+    atomic_write_json(snap_dir / "meta.json", meta)
+    atomic_write_json(snap_dir / "summary.json", summary)
+    print(json.dumps({"ok": True, "snapshot": meta, "summary": summary}, ensure_ascii=False))
+    return 0
+
+
+def cmd_heap_histogram(args: argparse.Namespace) -> int:
+    proc = run_jcmd(args.pid, "GC.class_histogram", timeout=15.0)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"GC.class_histogram exited {proc.returncode}")
+    snap_id = f"heap-{uuid.uuid4().hex[:8]}"
+    snap_dir = profiles_root() / snap_id
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(snap_dir / "histogram.txt", proc.stdout)
+    parsed = parse_heap_histogram(proc.stdout, pkg_filter=args.filter)
+    mb_total = round(parsed["totalBytes"] / (1024.0 * 1024.0), 2)
+    highlights = [f"Heap histogram: {parsed['totalInstances']} instances ({mb_total} MB total)"]
+    if parsed["topClasses"]:
+        top = parsed["topClasses"][0]
+        highlights.append(f"Largest class: {top['className']} ({round(top['bytes'] / (1024.0 * 1024.0), 2)} MB, {top['instances']} instances)")
+    summary = {"heap": parsed, "highlights": highlights}
+    meta = {
+        "id": snap_id,
+        "kind": "heap",
+        "pid": args.pid,
+        "label": args.label or "",
+        "status": "ready",
+        "createdAtMs": int(time.time() * 1000),
+        "completedAtMs": int(time.time() * 1000),
+    }
+    atomic_write_json(snap_dir / "meta.json", meta)
+    atomic_write_json(snap_dir / "summary.json", summary)
+    print(json.dumps({"ok": True, "snapshot": meta, "summary": summary}, ensure_ascii=False))
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    print(json.dumps(list_snapshots(limit=args.limit), ensure_ascii=False))
+    return 0
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    snap_dir = profiles_root() / args.id
+    meta = finalize_jfr_snapshot_if_ready(snap_dir)
+    if not meta:
+        raise RuntimeError(f"Snapshot not found: {args.id}")
+    summary = read_json(snap_dir / "summary.json", {})
+    summary = filter_summary(summary, args.filter)
+    print(json.dumps({"version": 1, "snapshot": meta, "summary": summary}, ensure_ascii=False))
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    res = diff_snapshots(args.baseline, args.target, pkg_filter=args.filter)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    snap_dir = profiles_root() / args.id
+    if snap_dir.is_dir():
+        shutil.rmtree(snap_dir)
+    print(json.dumps({"ok": True, "deleted": args.id}))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="studio-profile", description="Herdr Studio JVM Profiler & Inspector")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_jvms = sub.add_parser("jvms", help="List live local JVMs")
+    p_jvms.set_defaults(func=cmd_jvms)
+
+    p_met = sub.add_parser("metrics", help="Collect live metrics for a JVM PID")
+    p_met.add_argument("--pid", type=int, required=True)
+    p_met.set_defaults(func=cmd_metrics)
+
+    p_rec = sub.add_parser("record", help="Record a timed JFR/asprof snapshot")
+    p_rec.add_argument("--pid", type=int, required=True)
+    p_rec.add_argument("--event", choices=("cpu", "alloc", "lock", "wall"), default="cpu")
+    p_rec.add_argument("--duration", type=int, default=15)
+    p_rec.add_argument("--engine", choices=("auto", "jfr", "asprof"), default="auto")
+    p_rec.add_argument("--label", default="")
+    p_rec.add_argument("--run-id", default=None)
+    p_rec.set_defaults(func=cmd_record)
+
+    p_start = sub.add_parser("start", help="Start an open-ended profiling session")
+    p_start.add_argument("--pid", type=int, required=True)
+    p_start.add_argument("--event", choices=("cpu", "alloc", "lock", "wall"), default="cpu")
+    p_start.add_argument("--label", default="")
+    p_start.add_argument("--run-id", default=None)
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Stop an active profiling session and build summary")
+    p_stop.add_argument("--id", required=True)
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_td = sub.add_parser("thread-dump", help="Capture and analyze a JVM thread dump")
+    p_td.add_argument("--pid", type=int, required=True)
+    p_td.add_argument("--label", default="")
+    p_td.set_defaults(func=cmd_thread_dump)
+
+    p_heap = sub.add_parser("heap-histogram", help="Capture and filter a JVM heap class histogram")
+    p_heap.add_argument("--pid", type=int, required=True)
+    p_heap.add_argument("--filter", default=None)
+    p_heap.add_argument("--label", default="")
+    p_heap.set_defaults(func=cmd_heap_histogram)
+
+    p_ls = sub.add_parser("list", help="List saved profiling snapshots")
+    p_ls.add_argument("--limit", type=int, default=25)
+    p_ls.set_defaults(func=cmd_list)
+
+    p_sum = sub.add_parser("summary", help="Inspect a saved profiling snapshot summary")
+    p_sum.add_argument("--id", required=True)
+    p_sum.add_argument("--filter", default=None)
+    p_sum.set_defaults(func=cmd_summary)
+
+    p_diff = sub.add_parser("diff", help="Diff two saved snapshots")
+    p_diff.add_argument("--baseline", required=True)
+    p_diff.add_argument("--target", required=True)
+    p_diff.add_argument("--filter", default=None)
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_del = sub.add_parser("delete", help="Delete a saved profiling snapshot")
+    p_del.add_argument("--id", required=True)
+    p_del.set_defaults(func=cmd_delete)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        sys.exit(1)

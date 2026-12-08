@@ -1,0 +1,22 @@
+{
+  "name": "studio-profile",
+  "version": "1.0.0",
+  "api": 1,
+  "about": "JVM Profiler, Thread/Heap Inspector, Flamegraph Launcher & Agent Context Exporter",
+  "assets": [
+    "icons/flame.svg",
+    "icons/record.svg",
+    "icons/stop.svg",
+    "icons/threads.svg",
+    "icons/heap.svg",
+    "icons/diff.svg",
+    "icons/refresh.svg",
+    "icons/external.svg",
+    "icons/send.svg",
+    "icons/trash.svg",
+    "icons/close.svg"
+  ],
+  "commands": [
+    { "name": "refresh", "about": "Refresh live JVMs, metrics, and snapshots" }
+  ]
+}

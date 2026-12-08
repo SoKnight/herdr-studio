@@ -1,0 +1,1239 @@
+#!/usr/bin/env python3
+"""
+Herdr Studio Run Configuration Manager (studio-runner).
+
+Discovers, resolves, runs, monitors, and fetches logs for:
+- JetBrains IDEA run configurations (.run/*.run.xml, run/*.run.xml, .idea/runConfigurations/*.xml)
+- Native Herdr Studio run manifests (.herdr/run.toml, studio-run.toml, .studio-run.toml, run.toml)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import tomllib
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def state_root() -> Path:
+    custom = os.environ.get("HERDR_STUDIO_STATE_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser() / "runner"
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "herdr-studio" / "runner"
+
+
+def profiles_root() -> Path:
+    custom = os.environ.get("HERDR_STUDIO_STATE_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser() / "profiles"
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "herdr-studio" / "profiles"
+
+
+def atomic_write_json(path: Path, data: dict | list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def slugify(value: str, fallback: str = "cfg") -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip()).strip("-").lower()
+    return (s or fallback)[:48]
+
+
+def config_id(source_rel: str, name: str) -> str:
+    digest = hashlib.sha1(f"{source_rel}::{name}".encode("utf-8")).hexdigest()[:8]
+    return f"{slugify(name)}-{digest}"
+
+
+def expand_vars(value: str, project_dir: Path) -> str:
+    if not value:
+        return value
+    out = value.replace("$PROJECT_DIR$", str(project_dir))
+    out = out.replace("${PROJECT_DIR}", str(project_dir))
+    out = out.replace("$USER_HOME$", str(Path.home()))
+    return out
+
+
+def strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+
+# ---------------------------------------------------------------------------
+# JDK Discovery (SDKMAN, system JVMs, macOS JavaVirtualMachines, JAVA_*_HOME)
+# ---------------------------------------------------------------------------
+
+def discover_jdks() -> list[dict]:
+    found: dict[str, dict] = {}
+    sdkman_dir = Path(os.environ.get("SDKMAN_DIR", str(Path.home() / ".sdkman"))).expanduser()
+    sdk_java_dir = sdkman_dir / "candidates" / "java"
+    current_target = None
+    if (sdk_java_dir / "current").exists():
+        try:
+            current_target = str((sdk_java_dir / "current").resolve())
+        except Exception:
+            current_target = None
+
+    def register(home: Path, jdk_id: str, label: str, source: str, is_default: bool = False) -> None:
+        java_bin = home / "bin" / "java"
+        if not java_bin.is_file() or not os.access(java_bin, os.X_OK):
+            return
+        try:
+            resolved = str(home.resolve())
+        except Exception:
+            resolved = str(home)
+        if resolved in found:
+            if is_default:
+                found[resolved]["isDefault"] = True
+            return
+        found[resolved] = {
+            "id": jdk_id,
+            "label": label,
+            "path": str(home),
+            "resolvedPath": resolved,
+            "source": source,
+            "hasJcmd": (home / "bin" / "jcmd").is_file(),
+            "hasJfr": (home / "bin" / "jfr").is_file(),
+            "isDefault": is_default or (current_target is not None and resolved == current_target),
+        }
+
+    if sdk_java_dir.is_dir():
+        for entry in sorted(sdk_java_dir.iterdir()):
+            if entry.name == "current" or not entry.is_dir():
+                continue
+            register(entry, entry.name, entry.name, "sdkman")
+
+    for k, v in sorted(os.environ.items()):
+        if k == "JAVA_HOME" or (k.startswith("JAVA_") and k.endswith("_HOME")):
+            p = Path(v).expanduser()
+            if p.is_dir():
+                short = k[5:-5].lower().replace("_", "-") if k != "JAVA_HOME" else p.name
+                register(p, short or p.name, f"{p.name} ({k})", "env", is_default=(k == "JAVA_HOME"))
+
+    for base_dir in (Path("/usr/lib/jvm"), Path("/Library/Java/JavaVirtualMachines")):
+        if not base_dir.is_dir():
+            continue
+        for entry in sorted(base_dir.iterdir()):
+            candidate = entry / "Contents" / "Home" if (entry / "Contents" / "Home").is_dir() else entry
+            if candidate.is_dir():
+                register(candidate, entry.name, entry.name, "system")
+
+    items = list(found.values())
+    items.sort(key=lambda item: (not item["isDefault"], item["id"]))
+    return items
+
+
+def resolve_jdk(selector: str | None, jdks: list[dict] | None = None) -> dict | None:
+    if not selector or selector in ("default", "system", "BUNDLED", ""):
+        return None
+    if jdks is None:
+        jdks = discover_jdks()
+
+    p = Path(selector).expanduser()
+    if p.is_dir() and (p / "bin" / "java").is_file():
+        return {"id": p.name, "label": p.name, "path": str(p), "hasJcmd": (p / "bin" / "jcmd").is_file(), "hasJfr": (p / "bin" / "jfr").is_file(), "isDefault": False}
+
+    low = selector.strip().lower()
+    if low == "current":
+        for j in jdks:
+            if j.get("isDefault"):
+                return j
+    for j in jdks:
+        if j["id"].lower() == low:
+            return j
+    # Match prefix/major like "21-fx" -> "21.0.13.0-fx+3.1-zulu" or "21" -> "21.0..."
+    wants_fx = "-fx" in low
+    core = low.replace("-fx", "")
+    for j in jdks:
+        jid = j["id"].lower()
+        has_fx = "-fx" in jid
+        if wants_fx and not has_fx:
+            continue
+        if not wants_fx and has_fx and core.isdigit():
+            continue
+        if jid.startswith(f"{core}.") or jid.startswith(f"{core}-") or f"-{core}." in jid or f"/{core}" in jid:
+            return j
+    for j in jdks:
+        if low in j["id"].lower() or low in j["path"].lower():
+            return j
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Environment File & XML/TOML Configuration Parsers
+# ---------------------------------------------------------------------------
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if not path.is_file():
+        return env
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k:
+            continue
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        elif " #" in v:
+            v = v.split(" #", 1)[0].rstrip()
+        env[k] = v
+    return env
+
+
+def detect_node_pm(pkg_dir: Path) -> str:
+    for cur in (pkg_dir, pkg_dir.parent):
+        if (cur / "pnpm-lock.yaml").is_file():
+            return "pnpm"
+        if (cur / "bun.lockb").is_file() or (cur / "bun.lock").is_file():
+            return "bun"
+        if (cur / "yarn.lock").is_file():
+            return "yarn"
+        if (cur / "package-lock.json").is_file():
+            return "npm"
+    return "npm"
+
+
+def _xml_options(elem: ET.Element) -> dict[str, str]:
+    opts: dict[str, str] = {}
+    for child in elem:
+        if child.tag == "option" and "name" in child.attrib and "value" in child.attrib:
+            opts[child.attrib["name"]] = child.attrib["value"]
+    return opts
+
+
+def _xml_option_elem(elem: ET.Element, name: str) -> ET.Element | None:
+    for child in elem:
+        if child.tag == "option" and child.attrib.get("name") == name:
+            return child
+    return None
+
+
+def _xml_envs(cfg: ET.Element, project_dir: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    envs_el = cfg.find("envs")
+    if envs_el is not None:
+        for child in envs_el.findall("env"):
+            k = child.attrib.get("name", "")
+            v = child.attrib.get("value", "")
+            if k:
+                env[k] = expand_vars(v, project_dir)
+    return env
+
+
+def parse_idea_xml(path: Path, project_dir: Path) -> list[dict]:
+    try:
+        tree = ET.parse(path)
+        root = tree.getroot()
+    except Exception:
+        return []
+
+    cfg_elems: list[ET.Element] = []
+    if root.tag == "configuration":
+        cfg_elems = [root]
+    else:
+        cfg_elems = root.findall("configuration")
+
+    rel_source = str(path.relative_to(project_dir)) if path.is_relative_to(project_dir) else str(path)
+    out: list[dict] = []
+
+    for cfg in cfg_elems:
+        if cfg.attrib.get("default") == "true":
+            continue
+        name = cfg.attrib.get("name", path.stem.replace(".run", ""))
+        raw_type = cfg.attrib.get("type", "")
+        factory = cfg.attrib.get("factoryName", "")
+        cid = config_id(rel_source, name)
+
+        # Common Make step flag
+        method_el = cfg.find("method")
+        make_before = False
+        if method_el is not None:
+            for opt in method_el.findall("option"):
+                if opt.attrib.get("name") == "Make" and opt.attrib.get("enabled") == "true":
+                    make_before = True
+
+        # Common env files (Ktor envFilePaths + net.ashald.envfile)
+        env_files: list[str] = []
+        ef_opt = _xml_option_elem(cfg, "envFilePaths")
+        if ef_opt is not None:
+            for inner in ef_opt.findall("option"):
+                val = inner.attrib.get("value", "")
+                if val:
+                    env_files.append(expand_vars(val, project_dir))
+        for ext in cfg.findall("extension"):
+            if ext.attrib.get("name") == "net.ashald.envfile":
+                ext_opts = _xml_options(ext)
+                if ext_opts.get("IS_ENABLED") == "true":
+                    entries = ext.find("ENTRIES")
+                    if entries is not None:
+                        for ent in entries.findall("ENTRY"):
+                            if ent.attrib.get("IS_ENABLED") == "true" and ent.attrib.get("PATH"):
+                                env_files.append(expand_vars(ent.attrib["PATH"], project_dir))
+
+        if raw_type == "GradleRunConfiguration":
+            ess = cfg.find("ExternalSystemSettings")
+            if ess is None:
+                continue
+            ess_opts = _xml_options(ess)
+            env_map: dict[str, str] = {}
+            env_opt = _xml_option_elem(ess, "env")
+            if env_opt is not None:
+                for entry in env_opt.findall(".//entry"):
+                    k = entry.attrib.get("key", "")
+                    v = entry.attrib.get("value", "")
+                    if k:
+                        env_map[k] = expand_vars(v, project_dir)
+            tasks = [
+                opt.attrib["value"]
+                for opt in ess.findall("./option[@name='taskNames']//option")
+                if opt.attrib.get("value")
+            ]
+            script_params = expand_vars(ess_opts.get("scriptParameters", ""), project_dir)
+            vm_options = expand_vars(ess_opts.get("vmOptions", ""), project_dir)
+            cwd = expand_vars(ess_opts.get("externalProjectPath", ""), project_dir) or str(project_dir)
+            run_as_test = _xml_options(cfg).get("RunAsTest") == "true"
+            args = shlex.split(script_params) if script_params.strip() else []
+            out.append({
+                "id": cid,
+                "name": name,
+                "format": "idea",
+                "sourcePath": rel_source,
+                "ideaType": raw_type,
+                "kind": "gradle",
+                "cwd": cwd,
+                "tasks": tasks,
+                "args": args,
+                "vmArgs": shlex.split(vm_options) if vm_options.strip() else [],
+                "env": env_map,
+                "envFiles": env_files,
+                "runAsTest": run_as_test,
+                "jdk": None,
+                "commandPreview": format_gradle_preview(cwd, project_dir, tasks, args),
+            })
+
+        elif raw_type in ("Application", "KtorApplicationConfigurationType"):
+            opts = _xml_options(cfg)
+            main_class = opts.get("MAIN_CLASS_NAME") or opts.get("mainClass") or ""
+            vm_raw = opts.get("VM_PARAMETERS") or opts.get("vmParameters") or ""
+            prog_raw = opts.get("PROGRAM_PARAMETERS") or opts.get("programParameters") or ""
+            cwd = expand_vars(opts.get("WORKING_DIRECTORY", ""), project_dir) or str(project_dir)
+            mod_el = cfg.find("module")
+            module_name = mod_el.attrib.get("name", "") if mod_el is not None else ""
+            alt_jre = opts.get("ALTERNATIVE_JRE_PATH", "") if opts.get("ALTERNATIVE_JRE_PATH_ENABLED") == "true" else ""
+            env_map = _xml_envs(cfg, project_dir)
+            vm_args = shlex.split(expand_vars(vm_raw, project_dir)) if vm_raw.strip() else []
+            prog_args = shlex.split(expand_vars(prog_raw, project_dir)) if prog_raw.strip() else []
+            out.append({
+                "id": cid,
+                "name": name,
+                "format": "idea",
+                "sourcePath": rel_source,
+                "ideaType": raw_type,
+                "kind": "jvm",
+                "cwd": cwd,
+                "mainClass": main_class,
+                "module": module_name,
+                "vmArgs": vm_args,
+                "args": prog_args,
+                "env": env_map,
+                "envFiles": env_files,
+                "makeBeforeRun": make_before,
+                "jdk": alt_jre or None,
+                "commandPreview": f"java {' '.join(vm_args + [main_class] + prog_args)}".strip(),
+            })
+
+        elif raw_type == "js.build_tools.npm":
+            pkg_el = cfg.find("package-json")
+            cmd_el = cfg.find("command")
+            scripts = [s.attrib.get("value", "") for s in cfg.findall("./scripts/script") if s.attrib.get("value")]
+            pkg_raw = pkg_el.attrib.get("value", "") if pkg_el is not None else ""
+            pkg_path = Path(expand_vars(pkg_raw, project_dir)) if pkg_raw else project_dir / "package.json"
+            cwd = str(pkg_path.parent)
+            command = cmd_el.attrib.get("value", "run") if cmd_el is not None else "run"
+            pm = detect_node_pm(Path(cwd))
+            env_map = _xml_envs(cfg, project_dir)
+            args = [command, *scripts]
+            out.append({
+                "id": cid,
+                "name": name,
+                "format": "idea",
+                "sourcePath": rel_source,
+                "ideaType": raw_type,
+                "kind": "npm",
+                "packageManager": pm,
+                "cwd": cwd,
+                "scriptCommand": command,
+                "scripts": scripts,
+                "args": args,
+                "env": env_map,
+                "envFiles": env_files,
+                "jdk": None,
+                "commandPreview": f"{pm} {' '.join(args)}",
+            })
+
+        elif raw_type == "ShConfigurationType":
+            opts = _xml_options(cfg)
+            script_path = expand_vars(opts.get("SCRIPT_PATH", ""), project_dir)
+            script_text = expand_vars(opts.get("SCRIPT_TEXT", ""), project_dir)
+            script_opts = expand_vars(opts.get("SCRIPT_OPTIONS", ""), project_dir)
+            cwd = expand_vars(opts.get("SCRIPT_WORKING_DIRECTORY", ""), project_dir) or str(project_dir)
+            env_map = _xml_envs(cfg, project_dir)
+            args = shlex.split(script_opts) if script_opts.strip() else []
+            preview = f"{script_path} {' '.join(args)}".strip() if script_path else script_text.strip()
+            out.append({
+                "id": cid,
+                "name": name,
+                "format": "idea",
+                "sourcePath": rel_source,
+                "ideaType": raw_type,
+                "kind": "shell",
+                "cwd": cwd,
+                "scriptPath": script_path,
+                "command": script_text,
+                "args": args,
+                "env": env_map,
+                "envFiles": env_files,
+                "jdk": None,
+                "commandPreview": preview,
+            })
+
+        elif raw_type == "CompoundRunConfigurationType":
+            targets = [el.attrib.get("name", "") for el in cfg.findall("toRun") if el.attrib.get("name")]
+            out.append({
+                "id": cid,
+                "name": name,
+                "format": "idea",
+                "sourcePath": rel_source,
+                "ideaType": raw_type,
+                "kind": "compound",
+                "cwd": str(project_dir),
+                "runs": targets,
+                "env": {},
+                "envFiles": [],
+                "jdk": None,
+                "commandPreview": f"compound: {' + '.join(targets)}",
+            })
+
+    return out
+
+
+def format_gradle_preview(cwd: str, project_dir: Path, tasks: list[str], args: list[str]) -> str:
+    gradlew = Path(cwd) / "gradlew"
+    cmd = "./gradlew" if gradlew.is_file() else "gradle"
+    return " ".join([cmd, *tasks, *args]).strip()
+
+
+def _as_str_list(val) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return shlex.split(val)
+    if isinstance(val, list):
+        return [str(x) for x in val]
+    return [str(val)]
+
+
+def parse_studio_toml(path: Path, project_dir: Path) -> list[dict]:
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(doc, dict):
+        return []
+
+    raw_items: list[dict] = []
+    if isinstance(doc.get("run"), list):
+        for item in doc["run"]:
+            if isinstance(item, dict):
+                raw_items.append(item)
+    if isinstance(doc.get("runs"), dict):
+        for key, item in doc["runs"].items():
+            if isinstance(item, dict):
+                merged = dict(item)
+                merged.setdefault("name", key)
+                raw_items.append(merged)
+
+    if not raw_items:
+        return []
+
+    rel_source = str(path.relative_to(project_dir)) if path.is_relative_to(project_dir) else str(path)
+    defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    default_env = {str(k): expand_vars(str(v), project_dir) for k, v in (defaults.get("env") or {}).items()} if isinstance(defaults.get("env"), dict) else {}
+    default_env_files = [expand_vars(str(x), project_dir) for x in _as_str_list(defaults.get("env_files"))]
+    default_jdk = defaults.get("jdk")
+
+    out: list[dict] = []
+    for entry in raw_items:
+        name = str(entry.get("name") or entry.get("id") or "").strip()
+        if not name:
+            continue
+        kind = str(entry.get("kind") or "shell").strip().lower()
+        cid = str(entry.get("id") or config_id(rel_source, name))
+        cwd = expand_vars(str(entry.get("cwd") or ""), project_dir) or str(project_dir)
+        env_files = [*default_env_files, *[expand_vars(str(x), project_dir) for x in _as_str_list(entry.get("env_files"))]]
+        env = dict(default_env)
+        if isinstance(entry.get("env"), dict):
+            for k, v in entry["env"].items():
+                env[str(k)] = expand_vars(str(v), project_dir)
+        jdk = str(entry.get("jdk") or default_jdk or "") or None
+        args = _as_str_list(entry.get("args"))
+        vm_args = _as_str_list(entry.get("vm_args"))
+
+        item: dict = {
+            "id": cid,
+            "name": name,
+            "format": "toml",
+            "sourcePath": rel_source,
+            "kind": kind,
+            "cwd": cwd,
+            "args": args,
+            "vmArgs": vm_args,
+            "env": env,
+            "envFiles": env_files,
+            "jdk": jdk,
+        }
+
+        if kind == "gradle":
+            tasks = _as_str_list(entry.get("tasks") or entry.get("task"))
+            item["tasks"] = tasks
+            item["commandPreview"] = format_gradle_preview(cwd, project_dir, tasks, args)
+        elif kind == "jvm":
+            item["mainClass"] = str(entry.get("main_class") or entry.get("mainClass") or "")
+            item["module"] = str(entry.get("module") or "")
+            item["commandPreview"] = f"java {' '.join(vm_args + [item['mainClass']] + args)}".strip()
+        elif kind == "npm":
+            pm = str(entry.get("package_manager") or detect_node_pm(Path(cwd)))
+            cmd_word = str(entry.get("command") or "run")
+            script = str(entry.get("script") or "")
+            scripts = _as_str_list(entry.get("scripts")) or ([script] if script else [])
+            full_args = [cmd_word, *scripts, *args] if scripts else ([*shlex.split(cmd_word), *args])
+            item["packageManager"] = pm
+            item["scriptCommand"] = cmd_word
+            item["scripts"] = scripts
+            item["args"] = full_args
+            item["commandPreview"] = f"{pm} {' '.join(full_args)}".strip()
+        elif kind == "compound":
+            targets = _as_str_list(entry.get("runs"))
+            item["runs"] = targets
+            item["commandPreview"] = f"compound: {' + '.join(targets)}"
+        else:
+            item["kind"] = "shell"
+            command = expand_vars(str(entry.get("command") or ""), project_dir)
+            script_path = expand_vars(str(entry.get("script") or ""), project_dir)
+            item["command"] = command
+            item["scriptPath"] = script_path
+            item["commandPreview"] = command or f"{script_path} {' '.join(args)}".strip()
+
+        out.append(item)
+
+    return out
+
+
+def discover_configs(project_dir: Path) -> list[dict]:
+    configs: list[dict] = []
+    if not project_dir.is_dir():
+        return configs
+
+    toml_candidates = [
+        project_dir / ".herdr" / "run.toml",
+        project_dir / "studio-run.toml",
+        project_dir / ".studio-run.toml",
+        project_dir / "run.toml",
+    ]
+    for tp in toml_candidates:
+        if tp.is_file():
+            configs.extend(parse_studio_toml(tp, project_dir))
+
+    xml_files: list[Path] = []
+    for folder in (project_dir / ".run", project_dir / "run", project_dir / ".idea" / "runConfigurations"):
+        if folder.is_dir():
+            xml_files.extend(sorted(folder.glob("*.xml")))
+
+    seen_xml: set[Path] = set()
+    for xp in xml_files:
+        rxp = xp.resolve()
+        if rxp in seen_xml:
+            continue
+        seen_xml.add(rxp)
+        configs.extend(parse_idea_xml(xp, project_dir))
+
+    return configs
+
+
+# ---------------------------------------------------------------------------
+# Gradle Module Mapping & Init Scripts
+# ---------------------------------------------------------------------------
+
+def resolve_gradle_project_path(project_dir: Path, idea_module: str) -> str:
+    """Maps IDEA module names like 'backend.modules.app.main' to ':modules:app'."""
+    if not idea_module:
+        return ":"
+    mod = idea_module.strip()
+    if mod.startswith(":"):
+        return mod
+    parts = mod.split(".")
+    if parts and parts[-1] in ("main", "test", "jvmMain", "jvmTest"):
+        parts = parts[:-1]
+    if len(parts) <= 1:
+        return ":"
+
+    # Drop root project prefix and test segments like "modules:app"
+    candidates: list[list[str]] = []
+    for start in range(1, len(parts)):
+        candidates.append(parts[start:])
+    candidates.append(parts)
+
+    for segs in candidates:
+        rel_dir = project_dir.joinpath(*segs)
+        if (rel_dir / "build.gradle.kts").is_file() or (rel_dir / "build.gradle").is_file():
+            return ":" + ":".join(segs)
+
+    return ":" + ":".join(parts[1:])
+
+
+def write_gradle_profile_init_script(run_id: str, jfr_path: Path) -> Path:
+    init_path = state_root() / "init" / f"profile-{run_id}.gradle"
+    # Attach JFR flight recording to application/test JVMs, never to the Gradle daemon.
+    jfr_escaped = str(jfr_path).replace("\\", "\\\\").replace("'", "\\'")
+    script = f"""allprojects {{
+    tasks.withType(JavaExec).configureEach {{
+        jvmArgs('-XX:+UnlockDiagnosticVMOptions', '-XX:+DebugNonSafepoints',
+                '-XX:StartFlightRecording=name=studio_{run_id},settings=profile,dumponexit=true,filename={jfr_escaped}')
+    }}
+    tasks.withType(Test).configureEach {{
+        jvmArgs('-XX:+UnlockDiagnosticVMOptions', '-XX:+DebugNonSafepoints',
+                '-XX:StartFlightRecording=name=studio_{run_id}_test,settings=profile,dumponexit=true,filename={jfr_escaped}')
+    }}
+}}
+"""
+    atomic_write_text(init_path, script)
+    return init_path
+
+
+def write_gradle_jvm_init_script(
+    run_id: str,
+    target_project: str,
+    main_class: str,
+    vm_args: list[str],
+    prog_args: list[str],
+    cwd: str,
+) -> Path:
+    init_path = state_root() / "init" / f"jvm-{run_id}.gradle"
+    def q(val: str) -> str:
+        return "'" + val.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    vm_list = ", ".join(q(a) for a in vm_args)
+    arg_list = ", ".join(q(a) for a in prog_args)
+    script = f"""allprojects {{ proj ->
+    if (proj.path == {q(target_project)}) {{
+        proj.tasks.register('studioRunnerExec', JavaExec) {{
+            group = 'studio'
+            description = 'Launch IDEA/TOML JVM configuration'
+            mainClass.set({q(main_class)})
+            workingDir = proj.file({q(cwd)})
+            standardInput = System.in
+            def ss = proj.extensions.findByName('sourceSets')
+            if (ss != null && ss.findByName('main') != null) {{
+                classpath = ss.getByName('main').runtimeClasspath
+                dependsOn(ss.getByName('main').runtimeClasspath)
+            }}
+            jvmArgs([{vm_list}])
+            args([{arg_list}])
+        }}
+    }}
+}}
+"""
+    atomic_write_text(init_path, script)
+    return init_path
+
+
+# ---------------------------------------------------------------------------
+# Launching & Tracking Runs via herdr-core (hc)
+# ---------------------------------------------------------------------------
+
+def build_effective_env(cfg: dict, project_dir: Path, jdk_info: dict | None) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for ef in cfg.get("envFiles") or []:
+        p = Path(ef) if Path(ef).is_absolute() else project_dir / ef
+        env.update(parse_env_file(p))
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    if jdk_info and jdk_info.get("path"):
+        jhome = jdk_info["path"]
+        env["JAVA_HOME"] = jhome
+        cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["PATH"] = f"{jhome}/bin:{cur_path}"
+    return env
+
+
+def build_argv_for_config(
+    cfg: dict,
+    project_dir: Path,
+    run_id: str,
+    mode: str,
+    extra_args: list[str],
+    jfr_path: Path | None,
+) -> tuple[list[str], str, dict[str, str]]:
+    kind = cfg["kind"]
+    cwd = cfg.get("cwd") or str(project_dir)
+
+    if kind == "gradle":
+        gradlew = Path(cwd) / "gradlew"
+        if not gradlew.is_file() and (project_dir / "gradlew").is_file():
+            gradlew = project_dir / "gradlew"
+        gradle_cmd = str(gradlew) if gradlew.is_file() else "gradle"
+        argv = [gradle_cmd]
+        if cfg.get("vmArgs"):
+            opts = " ".join(shlex.quote(x) for x in cfg["vmArgs"])
+            argv.append(f"-Dorg.gradle.jvmargs={opts}")
+        if mode == "profile" and jfr_path is not None:
+            init_script = write_gradle_profile_init_script(run_id, jfr_path)
+            argv.extend(["--init-script", str(init_script)])
+        argv.extend(cfg.get("tasks") or [])
+        argv.extend(cfg.get("args") or [])
+        argv.extend(extra_args)
+        return argv, cwd, {}
+
+    if kind == "jvm":
+        main_class = cfg.get("mainClass") or ""
+        if not main_class:
+            raise RuntimeError(f"JVM configuration '{cfg['name']}' is missing mainClass")
+        vm_args = list(cfg.get("vmArgs") or [])
+        prog_args = [*(cfg.get("args") or []), *extra_args]
+        if mode == "profile" and jfr_path is not None:
+            vm_args.extend([
+                "-XX:+UnlockDiagnosticVMOptions",
+                "-XX:+DebugNonSafepoints",
+                f"-XX:StartFlightRecording=name=studio_{run_id},settings=profile,dumponexit=true,filename={jfr_path}",
+            ])
+
+        gradlew = project_dir / "gradlew"
+        if gradlew.is_file() or (project_dir / "build.gradle.kts").is_file() or (project_dir / "build.gradle").is_file():
+            target_proj = resolve_gradle_project_path(project_dir, cfg.get("module") or "")
+            init_script = write_gradle_jvm_init_script(run_id, target_proj, main_class, vm_args, prog_args, cwd)
+            gradle_cmd = str(gradlew) if gradlew.is_file() else "gradle"
+            task_path = "studioRunnerExec" if target_proj == ":" else f"{target_proj}:studioRunnerExec"
+            return [gradle_cmd, "--init-script", str(init_script), task_path], str(project_dir), {}
+
+        if (project_dir / "pom.xml").is_file():
+            cmd = ["mvn", "compile", "exec:java", f"-Dexec.mainClass={main_class}"]
+            if prog_args:
+                cmd.append(f"-Dexec.args={' '.join(shlex.quote(a) for a in prog_args)}")
+            extra_env = {"MAVEN_OPTS": " ".join(shlex.quote(a) for a in vm_args)} if vm_args else {}
+            return cmd, cwd, extra_env
+
+        cp = cfg.get("classpath") or "."
+        return ["java", *vm_args, "-cp", cp, main_class, *prog_args], cwd, {}
+
+    if kind == "npm":
+        pm = cfg.get("packageManager") or detect_node_pm(Path(cwd))
+        argv = [pm, *(cfg.get("args") or []), *extra_args]
+        return argv, cwd, {}
+
+    # shell
+    if cfg.get("scriptPath"):
+        sp = Path(cfg["scriptPath"])
+        if not sp.is_absolute():
+            sp = Path(cwd) / sp
+        argv = ["bash", str(sp), *(cfg.get("args") or []), *extra_args]
+        return argv, cwd, {}
+    command = (cfg.get("command") or "").strip()
+    if extra_args:
+        command = f"{command} {' '.join(shlex.quote(x) for x in extra_args)}".strip()
+    return ["bash", "-lc", command or "true"], cwd, {}
+
+
+def hc_exec(args: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
+    return subprocess.run(["hc", *args], text=True, capture_output=True, timeout=timeout)
+
+
+def find_config_by_query(configs: list[dict], query: str) -> dict | None:
+    q = query.strip()
+    for c in configs:
+        if c["id"] == q:
+            return c
+    for c in configs:
+        if c["name"] == q:
+            return c
+    low = q.lower()
+    for c in configs:
+        if c["name"].lower() == low or c["id"].lower() == low:
+            return c
+    return None
+
+
+def start_single_config(
+    cfg: dict,
+    project_dir: Path,
+    mode: str,
+    profile_event: str,
+    jdk_info: dict | None,
+    extra_args: list[str],
+    machine: str | None,
+    all_configs: list[dict],
+) -> dict:
+    if cfg["kind"] == "compound":
+        children = []
+        for target_name in cfg.get("runs") or []:
+            child_cfg = find_config_by_query(all_configs, target_name)
+            if child_cfg and child_cfg["kind"] != "compound":
+                children.append(start_single_config(child_cfg, project_dir, mode, profile_event, jdk_info, [], machine, all_configs))
+        return {"ok": True, "compound": True, "config": cfg, "children": children}
+
+    run_id = uuid.uuid4().hex[:10]
+    jfr_path = None
+    profile_id = None
+    if mode == "profile":
+        profile_id = f"prof-{run_id}"
+        jfr_path = profiles_root() / profile_id / "recording.jfr"
+        jfr_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            profiles_root() / profile_id / "meta.json",
+            {
+                "id": profile_id,
+                "runId": run_id,
+                "configName": cfg["name"],
+                "event": profile_event or "cpu",
+                "engine": "jfr",
+                "status": "recording",
+                "createdAtMs": int(time.time() * 1000),
+                "jfrPath": str(jfr_path),
+            },
+        )
+
+    argv, cwd, extra_from_builder = build_argv_for_config(cfg, project_dir, run_id, mode, extra_args, jfr_path)
+    env_map = build_effective_env(cfg, project_dir, jdk_info)
+    env_map.update(extra_from_builder)
+
+    launch_argv = argv
+    if env_map:
+        env_pairs = [f"{k}={v}" for k, v in env_map.items()]
+        launch_argv = ["env", *env_pairs, *argv]
+
+    term_name = f"run-{run_id}"
+    safe_label_name = re.sub(r"[^a-zA-Z0-9._:/ -]", "_", cfg["name"])[:48]
+    hc_args = [
+        "run", "--bg", "--json", "--no-parent", "--no-notify",
+        "--name", term_name,
+        "--cwd", cwd,
+        "--label", "studio_runner=1",
+        "--label", f"studio_run_id={run_id}",
+        "--label", f"studio_config={cfg['id']}",
+        "--label", f"studio_name={safe_label_name}",
+        "--label", f"studio_kind={cfg['kind']}",
+        "--label", f"studio_mode={mode}",
+    ]
+    if machine:
+        hc_args.extend(["--on", machine])
+    hc_args.append("--")
+    hc_args.extend(launch_argv)
+
+    proc = hc_exec(hc_args, timeout=15.0)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "").strip() or f"hc run exited {proc.returncode}")
+
+    hc_info = {}
+    try:
+        hc_info = json.loads(proc.stdout)
+    except Exception:
+        hc_info = {"address": term_name}
+
+    address = hc_info.get("address") or (f"{machine}/{term_name}" if machine else term_name)
+    meta = {
+        "runId": run_id,
+        "terminal": address,
+        "terminalName": term_name,
+        "repo": str(project_dir),
+        "machine": machine,
+        "configId": cfg["id"],
+        "configName": cfg["name"],
+        "kind": cfg["kind"],
+        "mode": mode,
+        "profileId": profile_id,
+        "jfrPath": str(jfr_path) if jfr_path else None,
+        "jdk": jdk_info.get("id") if jdk_info else cfg.get("jdk"),
+        "cwd": cwd,
+        "argv": argv,
+        "startedAtMs": int(time.time() * 1000),
+    }
+    atomic_write_json(state_root() / "runs" / f"{run_id}.json", meta)
+
+    return {
+        "ok": True,
+        "runId": run_id,
+        "terminal": address,
+        "config": cfg,
+        "mode": mode,
+        "profileId": profile_id,
+        "argv": argv,
+    }
+
+
+def _collect_local_process_tree() -> tuple[dict[int, list[int]], dict[int, str]]:
+    children: dict[int, list[int]] = {}
+    cmds: dict[int, str] = {}
+    try:
+        proc = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], text=True, capture_output=True, timeout=3.0)
+        if proc.returncode != 0:
+            return children, cmds
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+            except ValueError:
+                continue
+            cmd = parts[2] if len(parts) > 2 else ""
+            children.setdefault(ppid, []).append(pid)
+            cmds[pid] = cmd
+    except Exception:
+        pass
+    return children, cmds
+
+
+def _find_descendant_jvm_pid(root_pid: int | None, children: dict[int, list[int]], cmds: dict[int, str], jcmd_pids: dict[int, str]) -> tuple[int | None, str | None]:
+    if not root_pid:
+        return None, None
+    queue = [root_pid]
+    seen = {root_pid}
+    candidates: list[tuple[int, str]] = []
+    while queue:
+        cur = queue.pop(0)
+        cmd = cmds.get(cur, "")
+        is_java = cur in jcmd_pids or ("/java" in cmd.split(" ", 1)[0] or cmd.startswith("java "))
+        if is_java:
+            main = jcmd_pids.get(cur, cmd)
+            if "GradleDaemon" not in main and "GradleWrapperMain" not in main and "KotlinCompileDaemon" not in main:
+                candidates.append((cur, main))
+        for ch in children.get(cur, []):
+            if ch not in seen:
+                seen.add(ch)
+                queue.append(ch)
+    if candidates:
+        return candidates[-1]
+    return None, None
+
+
+def _list_jcmd_pids() -> dict[int, str]:
+    jcmd_bin = None
+    for cand in (
+        os.environ.get("JAVA_HOME", "") + "/bin/jcmd",
+        str(Path.home() / ".sdkman" / "candidates" / "java" / "current" / "bin" / "jcmd"),
+    ):
+        if cand and Path(cand).is_file():
+            jcmd_bin = cand
+            break
+    if not jcmd_bin:
+        jcmd_bin = "jcmd"
+    out: dict[int, str] = {}
+    try:
+        proc = subprocess.run([jcmd_bin, "-l"], text=True, capture_output=True, timeout=3.0)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if parts and parts[0].isdigit():
+                    out[int(parts[0])] = parts[1] if len(parts) > 1 else ""
+    except Exception:
+        pass
+    return out
+
+
+def load_saved_runs() -> dict[str, dict]:
+    runs_dir = state_root() / "runs"
+    out: dict[str, dict] = {}
+    if not runs_dir.is_dir():
+        return out
+    for p in sorted(runs_dir.glob("*.json")):
+        doc = read_json(p, None)
+        if isinstance(doc, dict) and doc.get("runId"):
+            out[doc["runId"]] = doc
+    return out
+
+
+def list_runs(repo_filter: str | None = None, machine_filter: str | None = None) -> dict:
+    saved = load_saved_runs()
+    proc = hc_exec(["ls", "--all", "--json"], timeout=6.0)
+    terminals = []
+    if proc.returncode == 0:
+        try:
+            terminals = json.loads(proc.stdout).get("terminals") or []
+        except Exception:
+            terminals = []
+
+    children, cmds = _collect_local_process_tree()
+    jcmd_pids = _list_jcmd_pids() if any(t.get("state") == "live" for t in terminals) else {}
+
+    seen_run_ids: set[str] = set()
+    items: list[dict] = []
+
+    for term in terminals:
+        labels = term.get("labels") or {}
+        run_id = labels.get("studio_run_id") or ""
+        name = term.get("name") or ""
+        if not run_id and name.startswith("run-"):
+            run_id = name[4:]
+        meta = saved.get(run_id)
+        if not meta and labels.get("studio_runner") != "1":
+            continue
+        if run_id:
+            seen_run_ids.add(run_id)
+
+        repo = meta.get("repo") if meta else None
+        if repo_filter and repo and str(Path(repo).resolve()) != str(Path(repo_filter).resolve()):
+            continue
+        term_machine = meta.get("machine") if meta else (term["address"].split("/", 1)[0] if "/" in term.get("address", "") else None)
+        if machine_filter is not None and term_machine != machine_filter:
+            continue
+
+        jvm_pid = None
+        jvm_main = None
+        root_pid = None
+        if term.get("state") == "live" and not term_machine:
+            g_proc = hc_exec(["get", term["address"], "--json"], timeout=4.0)
+            if g_proc.returncode == 0:
+                try:
+                    root_pid = json.loads(g_proc.stdout).get("pid")
+                except Exception:
+                    root_pid = None
+            jvm_pid, jvm_main = _find_descendant_jvm_pid(root_pid, children, cmds, jcmd_pids)
+
+        items.append({
+            "runId": run_id or term["address"],
+            "terminal": term["address"],
+            "configId": meta.get("configId") if meta else labels.get("studio_config"),
+            "configName": (meta.get("configName") if meta else None) or labels.get("studio_name") or name or term["address"],
+            "kind": (meta.get("kind") if meta else None) or labels.get("studio_kind") or "shell",
+            "mode": (meta.get("mode") if meta else None) or labels.get("studio_mode") or "run",
+            "repo": repo or term.get("cwd"),
+            "cwd": (meta.get("cwd") if meta else None) or term.get("cwd"),
+            "machine": term_machine,
+            "state": term.get("state") or "unknown",
+            "exitCode": term.get("exit_code"),
+            "reason": term.get("reason"),
+            "pid": root_pid,
+            "jvmPid": jvm_pid,
+            "jvmMain": jvm_main,
+            "profileId": meta.get("profileId") if meta else None,
+            "jfrPath": meta.get("jfrPath") if meta else None,
+            "startedAtMs": meta.get("startedAtMs") if meta else term.get("created_ms"),
+            "finishedAtMs": term.get("finished_ms"),
+        })
+
+    # Include recent saved runs whose terminals were pruned from hc ls (keep recent 25)
+    archived = []
+    for run_id, meta in saved.items():
+        if run_id in seen_run_ids:
+            continue
+        if repo_filter and meta.get("repo") and str(Path(meta["repo"]).resolve()) != str(Path(repo_filter).resolve()):
+            continue
+        if machine_filter is not None and meta.get("machine") != machine_filter:
+            continue
+        archived.append({
+            "runId": run_id,
+            "terminal": meta.get("terminal"),
+            "configId": meta.get("configId"),
+            "configName": meta.get("configName"),
+            "kind": meta.get("kind") or "shell",
+            "mode": meta.get("mode") or "run",
+            "repo": meta.get("repo"),
+            "cwd": meta.get("cwd"),
+            "machine": meta.get("machine"),
+            "state": "finished",
+            "exitCode": None,
+            "reason": "archived",
+            "pid": None,
+            "jvmPid": None,
+            "jvmMain": None,
+            "profileId": meta.get("profileId"),
+            "jfrPath": meta.get("jfrPath"),
+            "startedAtMs": meta.get("startedAtMs"),
+            "finishedAtMs": None,
+        })
+    archived.sort(key=lambda r: r.get("startedAtMs") or 0, reverse=True)
+    items.extend(archived[:10])
+    items.sort(key=lambda r: (r.get("state") != "live", -(r.get("startedAtMs") or 0)))
+
+    return {"version": 1, "runs": items}
+
+
+def resolve_run_target(target: str) -> tuple[str, dict | None]:
+    saved = load_saved_runs()
+    if target in saved:
+        meta = saved[target]
+        return meta.get("terminal") or f"run-{target}", meta
+    for run_id, meta in sorted(saved.items(), key=lambda kv: kv[1].get("startedAtMs") or 0, reverse=True):
+        if meta.get("configName") == target or meta.get("configId") == target:
+            return meta.get("terminal") or f"run-{run_id}", meta
+    return target, None
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def cmd_jdks(_args: argparse.Namespace) -> int:
+    print(json.dumps({"version": 1, "jdks": discover_jdks()}, ensure_ascii=False))
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).expanduser().resolve()
+    jdks = discover_jdks()
+    configs = discover_configs(repo)
+    print(json.dumps({"version": 1, "repo": str(repo), "configs": configs, "jdks": jdks}, ensure_ascii=False))
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).expanduser().resolve()
+    configs = discover_configs(repo)
+    cfg = find_config_by_query(configs, args.config)
+    if not cfg:
+        print(json.dumps({"ok": False, "error": f"Configuration not found: {args.config}"}), file=sys.stderr)
+        return 1
+    jdks = discover_jdks()
+    jdk_selector = args.jdk or cfg.get("jdk")
+    jdk_info = resolve_jdk(jdk_selector, jdks) if jdk_selector else None
+    extra_args = shlex.split(args.args) if args.args else []
+    res = start_single_config(
+        cfg=cfg,
+        project_dir=repo,
+        mode=args.mode,
+        profile_event=args.profile_event,
+        jdk_info=jdk_info,
+        extra_args=extra_args,
+        machine=args.on or None,
+        all_configs=configs,
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_runs(args: argparse.Namespace) -> int:
+    res = list_runs(repo_filter=args.repo, machine_filter=args.on)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    addr, meta = resolve_run_target(args.target)
+    action = "kill" if args.force else "interrupt"
+    proc = hc_exec([action, addr], timeout=8.0)
+    if proc.returncode != 0:
+        print(json.dumps({"ok": False, "error": (proc.stderr or proc.stdout).strip()}), file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, "action": action, "terminal": addr, "runId": meta.get("runId") if meta else None}))
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    addr, meta = resolve_run_target(args.target)
+    proc = hc_exec(["read", addr, "--lines", str(args.lines)], timeout=8.0)
+    if proc.returncode != 0:
+        print(json.dumps({"ok": False, "error": (proc.stderr or proc.stdout).strip()}), file=sys.stderr)
+        return 1
+    text = proc.stdout
+    if args.strip_ansi:
+        text = strip_ansi(text)
+    if args.grep:
+        pat = re.compile(args.grep, re.IGNORECASE)
+        lines = [line for line in text.splitlines() if pat.search(line)]
+        text = "\n".join(lines)
+    if args.json:
+        print(json.dumps({
+            "ok": True,
+            "terminal": addr,
+            "runId": meta.get("runId") if meta else None,
+            "text": text,
+        }, ensure_ascii=False))
+    else:
+        print(text)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="studio-runner", description="Herdr Studio Run Configuration Manager")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_jdks = sub.add_parser("jdks", help="List detected JDK installations")
+    p_jdks.set_defaults(func=cmd_jdks)
+
+    p_disc = sub.add_parser("discover", help="Discover run configurations in a repository")
+    p_disc.add_argument("--repo", default=os.getcwd())
+    p_disc.set_defaults(func=cmd_discover)
+
+    p_start = sub.add_parser("start", help="Start a run configuration via herdr-core")
+    p_start.add_argument("--repo", default=os.getcwd())
+    p_start.add_argument("--config", required=True)
+    p_start.add_argument("--mode", choices=("run", "profile"), default="run")
+    p_start.add_argument("--profile-event", choices=("cpu", "alloc", "lock", "wall", "jfr"), default="cpu")
+    p_start.add_argument("--jdk", default=None)
+    p_start.add_argument("--args", default="")
+    p_start.add_argument("--on", default=None)
+    p_start.set_defaults(func=cmd_start)
+
+    p_runs = sub.add_parser("runs", help="List active and recent runner executions")
+    p_runs.add_argument("--repo", default=None)
+    p_runs.add_argument("--on", default=None)
+    p_runs.set_defaults(func=cmd_runs)
+
+    p_stop = sub.add_parser("stop", help="Interrupt or kill a running configuration")
+    p_stop.add_argument("--target", required=True)
+    p_stop.add_argument("--force", action="store_true")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_logs = sub.add_parser("logs", help="Read logs from a configuration terminal")
+    p_logs.add_argument("--target", required=True)
+    p_logs.add_argument("--lines", type=int, default=120)
+    p_logs.add_argument("--grep", default=None)
+    p_logs.add_argument("--strip-ansi", action="store_true")
+    p_logs.add_argument("--json", action="store_true")
+    p_logs.set_defaults(func=cmd_logs)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        sys.exit(1)

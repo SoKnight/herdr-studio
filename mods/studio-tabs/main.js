@@ -28,6 +28,11 @@ const usageShownNow = () => {
   return Boolean(panel && !panel.hidden && body?.active === "usage");
 };
 
+const bottomShown = child => {
+  const root = layout(), bp = findNode(root, "bottom-panel"), bb = findNode(root, "bottom-body");
+  return Boolean(bp && !bp.hidden && bb?.active === child);
+};
+
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -100,7 +105,11 @@ export default class Tabs extends View {
           const root = layout(), panel = findNode(root, "panel"), body = findNode(root, "panel-body");
           const revShown = Boolean(panel && !panel.hidden && body?.active === "changes");
           this.choosePanel(space, revShown ? null : "changes", cx);
-        }
+        } else if (cmd === "open-runner") this.chooseBottom("runner", cx);
+        else if (cmd === "toggle-runner") this.chooseBottom(bottomShown("runner") ? null : "runner", cx);
+        else if (cmd === "open-profile") this.chooseBottom("profile", cx);
+        else if (cmd === "toggle-profile") this.chooseBottom(bottomShown("profile") ? null : "profile", cx);
+        else if (cmd === "close-bottom") this.chooseBottom(null, cx);
       }
     });
     this.collectUsage(cx, false);
@@ -197,6 +206,16 @@ export default class Tabs extends View {
   choosePanel(space, value, cx) {
     if (space) this.savePanel(space.id, value);
     this.showPanel(value, cx);
+  }
+
+  chooseBottom(value, cx) {
+    if (value) {
+      run("layout.select", { stack: "bottom-body", child: value });
+      run("layout.show", { id: "bottom-panel" });
+    } else {
+      run("layout.hide", { id: "bottom-panel" });
+    }
+    cx?.notify?.();
   }
 
   syncSidebar(sidebar) {
@@ -302,8 +321,8 @@ export default class Tabs extends View {
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
-    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("usage") ? 104 : 0);
-    const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes" || panel === "usage").length * 32;
+    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("usage") ? 104 : 0) + 148;
+    const iconWidths = (enabled.filter(panel => panel === "files" || panel === "changes" || panel === "usage").length + 2) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -357,6 +376,7 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    const bottomPanel = findNode(root, "bottom-panel"), bottomBody = findNode(root, "bottom-body");
     this.syncPanel(space, panel, body, enabled, cx);
     const panelButton = (id, label, icon, badge = null) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -368,10 +388,24 @@ export default class Tabs extends View {
         .when(panelLabels, el => el.child(label))
         .when(Boolean(badge), el => el.child(div().px(4).py(0.5).rounded(4).bg(badge.color + "24").text_size(10.5).font_medium().text_color(badge.color).child(badge.text)));
     };
+    const bottomButton = (id, label, icon, badge = null) => {
+      const on = bottomPanel && !bottomPanel.hidden && bottomBody?.active === id;
+      return h_flex().id(`bottom-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
+        .accessibility_label(label).when(!panelLabels, el => el.tooltip(label))
+        .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
+        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+        .on_click((_e, cx) => this.chooseBottom(on ? null : id, cx)).child(svg(icon).size(14))
+        .when(panelLabels, el => el.child(label))
+        .when(Boolean(badge), el => el.child(div().px(4).py(0.5).rounded(4).bg(badge.color + "24").text_size(10.5).font_medium().text_color(badge.color).child(badge.text)));
+    };
     const minLeft = shared("studio.usage")?.summary?.minLeftPct;
     const usageBadge = minLeft !== null && minLeft !== undefined
       ? { text: `${Math.round(minLeft)}%`, color: minLeft < 15 ? t.ansi1 : minLeft < 30 ? t.ansi3 : t.muted }
       : null;
+    const liveRuns = shared("studio.runner.liveCount") ?? 0;
+    const runBadge = liveRuns > 0 ? { text: String(liveRuns), color: t.ansi2 } : null;
+    const profRec = Boolean(shared("studio.profile.recording"));
+    const profBadge = profRec ? { text: "REC", color: t.ansi1 } : null;
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
@@ -397,6 +431,8 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+        .when(panelIcons, el => el.child(bottomButton("runner", "Run", "mods/studio-runner/icons/play.svg", runBadge)))
+        .when(panelIcons, el => el.child(bottomButton("profile", "Profile", "mods/studio-profile/icons/flame.svg", profBadge)))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Review", "mods/studio-review/icons/review.svg")))
         .when(panelIcons && enabled.includes("usage"), el => el.child(panelButton("usage", "Usage", "mods/studio-usage/usage.svg", usageBadge)))

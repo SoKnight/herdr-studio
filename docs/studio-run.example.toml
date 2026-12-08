@@ -1,0 +1,32 @@
+# Example native Herdr Studio run configuration manifest.
+# Place in your repository as `.herdr/run.toml` or `studio-run.toml`.
+
+[defaults]
+jdk = "21"
+env_files = [".env"]
+
+[[run]]
+name = "Backend API"
+kind = "gradle"
+tasks = ["run"]
+args = ["-x", "test"]
+env = { APP_ENV = "dev" }
+
+[[run]]
+name = "Ktor App"
+kind = "jvm"
+main_class = "com.example.AppKt"
+module = ":app"
+vm_args = ["--enable-native-access=ALL-UNNAMED"]
+jdk = "25"
+
+[[run]]
+name = "Web Frontend"
+kind = "npm"
+cwd = "$PROJECT_DIR$/web"
+script = "dev"
+
+[[run]]
+name = "Full Stack"
+kind = "compound"
+runs = ["Backend API", "Web Frontend"]

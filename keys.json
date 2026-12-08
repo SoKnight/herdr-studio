@@ -1,6 +1,8 @@
 {
   "layout:studio": {
     "ctrl-shift-u": "studio-tabs.toggle-usage",
-    "ctrl-shift-g": "studio-tabs.toggle-review"
+    "ctrl-shift-g": "studio-tabs.toggle-review",
+    "ctrl-shift-r": "studio-tabs.toggle-runner",
+    "ctrl-shift-p": "studio-tabs.toggle-profile"
   }
 }

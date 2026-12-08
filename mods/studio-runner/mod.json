@@ -1,0 +1,22 @@
+{
+  "name": "studio-runner",
+  "version": "1.0.0",
+  "api": 1,
+  "about": "IDEA-compatible Run Configuration Manager (Gradle, JVM/Ktor, npm, shell, TOML)",
+  "assets": [
+    "icons/play.svg",
+    "icons/stop.svg",
+    "icons/refresh.svg",
+    "icons/flame.svg",
+    "icons/terminal.svg",
+    "icons/gradle.svg",
+    "icons/coffee.svg",
+    "icons/node.svg",
+    "icons/layers.svg",
+    "icons/close.svg"
+  ],
+  "commands": [
+    { "name": "refresh", "about": "Refresh run configurations and active executions" },
+    { "name": "run-selected", "about": "Run the currently selected configuration" }
+  ]
+}
