@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""
+Local statusLine hook for Claude Code and Antigravity CLI (agy).
+Reads JSON from stdin, atomically stores context, prompt-cache, and rate-limit
+snapshots under ~/.local/state/herdr-studio/usage (or $HERDR_STUDIO_USAGE_DIR),
+and prints a Catppuccin Mocha TrueColor statusLine to stdout without network I/O.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "herdr-studio" / "usage"
+MAX_HISTORY_POINTS = 300
+MAX_HISTORY_AGE_MS = 72 * 3600 * 1000
+
+# Catppuccin Mocha TrueColor ANSI palette for statusLine output
+C_MAUVE = "\x1b[38;2;203;166;247m"
+C_BLUE = "\x1b[38;2;137;180;250m"
+C_PEACH = "\x1b[38;2;250;179;135m"
+C_GREEN = "\x1b[38;2;166;227;161m"
+C_YELLOW = "\x1b[38;2;249;226;175m"
+C_RED = "\x1b[38;2;243;139;168m"
+C_SUB = "\x1b[38;2;166;173;200m"
+C_DIM = "\x1b[38;2;108;112;134m"
+C_RESET = "\x1b[0m"
+C_BOLD = "\x1b[1m"
+
+AGY_WINDOW_META = {
+    "gemini-5h": {"label": "5h", "group": "gemini", "group_label": "Gemini", "window_minutes": 300},
+    "gemini-weekly": {"label": "7d", "group": "gemini", "group_label": "Gemini", "window_minutes": 10080},
+    "3p-5h": {"label": "5h", "group": "3p", "group_label": "Claude/GPT", "window_minutes": 300},
+    "3p-weekly": {"label": "7d", "group": "3p", "group_label": "Claude/GPT", "window_minutes": 10080},
+}
+
+
+def c_wrap(color: str, text: str) -> str:
+    return f"{color}{text}{C_RESET}"
+
+
+def ctx_color(used_pct: float) -> str:
+    if used_pct > 80:
+        return C_RED
+    if used_pct >= 60:
+        return C_YELLOW
+    return C_GREEN
+
+
+def fmt_ctx_bar(used_pct: float, width: int = 8) -> str:
+    clamped = max(0.0, min(100.0, float(used_pct)))
+    filled = int(round(clamped / 100.0 * width))
+    col = ctx_color(clamped)
+    return f"{col}{'█' * filled}{C_DIM}{'░' * (width - filled)}{C_RESET}"
+
+
+def state_root() -> Path:
+    custom = os.environ.get("HERDR_STUDIO_USAGE_DIR", "").strip()
+    return Path(custom).expanduser() if custom else DEFAULT_STATE_DIR
+
+
+def atomic_write_json(path: Path, payload: dict | list, compact: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if compact:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    else:
+        raw = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def parse_epoch_ms(val) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if num <= 0:
+            return None
+        return int(num * 1000) if num < 10_000_000_000 else int(num)
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ms = int(dt.timestamp() * 1000)
+            return ms if ms > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def append_history(history_path: Path, now_ms: int, windows: dict) -> None:
+    """Appends a compact limit snapshot for burn-rate pace estimation."""
+    if not windows:
+        return
+    points = read_json(history_path, [])
+    if not isinstance(points, list):
+        points = []
+    cutoff = now_ms - MAX_HISTORY_AGE_MS
+    points = [p for p in points if isinstance(p, dict) and (p.get("ts_ms") or 0) >= cutoff]
+
+    compact_windows = {
+        k: {"used_pct": round(float(v["used_pct"]), 2), "resets_at_ms": v.get("resets_at_ms")}
+        for k, v in windows.items()
+        if v.get("used_pct") is not None
+    }
+    if not compact_windows:
+        return
+
+    should_append = True
+    if points:
+        last = points[-1]
+        dt = now_ms - (last.get("ts_ms") or 0)
+        last_w = last.get("windows") or {}
+        changed = any(
+            abs((last_w.get(k, {}).get("used_pct") or -999) - v["used_pct"]) >= 0.1
+            or last_w.get(k, {}).get("resets_at_ms") != v.get("resets_at_ms")
+            for k, v in compact_windows.items()
+        )
+        if dt < 15_000 and not changed:
+            should_append = False
+
+    if should_append:
+        points.append({"ts_ms": now_ms, "windows": compact_windows})
+        if len(points) > MAX_HISTORY_POINTS:
+            points = points[-MAX_HISTORY_POINTS:]
+        atomic_write_json(history_path, points, compact=True)
+
+
+def env_context() -> dict:
+    return {
+        "herdr_terminal": os.environ.get("HERDR_TERMINAL", ""),
+        "herdr_pane": os.environ.get("HERDR_PANE", ""),
+        "herdr_space": os.environ.get("HERDR_SPACE", ""),
+    }
+
+
+def sanitize_id(raw: str, fallback: str) -> str:
+    cleaned = "".join(c if c.isalnum() or c in "-_." else "_" for c in (raw or "").strip())
+    return cleaned[:96] if cleaned else fallback
+
+
+def format_tokens(n: int | float | None) -> str:
+    if not n or n <= 0:
+        return "0"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}m"
+    if n >= 1_000:
+        return f"{round(n / 1_000)}k"
+    return str(int(n))
+
+
+def fmt_ttl_min_sec(sec: int) -> str:
+    s = max(0, sec)
+    m = s // 60
+    rem = s % 60
+    return f"{m}m{rem}s" if m > 0 else f"{rem}s"
+
+
+def format_statusline(model: str, used_pct, ctx_tokens: int, ctx_size, cache_hit, ttl_text: str = "") -> str:
+    sep = c_wrap(C_DIM, " │ ")
+    segments = []
+    if model:
+        segments.append(c_wrap(C_MAUVE + C_BOLD, f"✦ {model}"))
+
+    if used_pct is not None:
+        bar = fmt_ctx_bar(float(used_pct))
+        pct_s = c_wrap(ctx_color(float(used_pct)) + C_BOLD, f"{round(float(used_pct))}%")
+        tok_s = f"{format_tokens(ctx_tokens)}/{format_tokens(ctx_size)}" if ctx_size else format_tokens(ctx_tokens)
+        segments.append(f"{c_wrap(C_SUB, '⛁')} [{bar}] {pct_s} {c_wrap(C_DIM, tok_s)}")
+    elif ctx_tokens:
+        segments.append(f"{c_wrap(C_SUB, '⛁')} {c_wrap(C_GREEN, format_tokens(ctx_tokens))}")
+
+    if cache_hit is not None and cache_hit > 0:
+        c_col = C_GREEN if cache_hit >= 80 else (C_YELLOW if cache_hit >= 50 else C_RED)
+        suffix = f" {c_wrap(C_DIM, ttl_text)}" if ttl_text else ""
+        segments.append(f"{c_wrap(c_col, f'⚡ {round(cache_hit)}%')}{suffix}")
+
+    return sep.join(segments)
+
+
+def handle_claude(data: dict, root: Path, now_ms: int) -> str:
+    cdir = root / "claude"
+    sid = sanitize_id(str(data.get("session_id") or ""), f"anon-{os.getppid()}")
+    sess_path = cdir / "sessions" / f"{sid}.json"
+    prev = read_json(sess_path, {})
+
+    ws = data.get("workspace") or {}
+    cwd = str(ws.get("current_dir") or data.get("cwd") or "")
+    model_obj = data.get("model") or {}
+    model = str(model_obj.get("display_name") or model_obj.get("id") or "")
+
+    cw = data.get("context_window") or {}
+    ctx_size = cw.get("context_window_size")
+    used_pct = cw.get("used_percentage")
+    cur = cw.get("current_usage") or {}
+
+    cur_in = cur.get("input_tokens") or 0
+    cache_create = cur.get("cache_creation_input_tokens") or 0
+    cache_read = cur.get("cache_read_input_tokens") or 0
+    cur_total = cur_in + cache_create + cache_read
+
+    if cur_total > 0:
+        ctx_tokens = cur_total
+    elif used_pct is not None and ctx_size:
+        ctx_tokens = int(round(float(used_pct) / 100.0 * float(ctx_size)))
+    else:
+        ctx_tokens = cw.get("total_input_tokens") or 0
+
+    if used_pct is None and ctx_size and ctx_tokens:
+        used_pct = round(ctx_tokens / float(ctx_size) * 100.0, 1)
+
+    turn_cache_denom = cur_in + cache_create + cache_read
+    if turn_cache_denom > 0:
+        turn_cache_hit = round(cache_read / turn_cache_denom * 100.0, 1)
+    else:
+        turn_cache_hit = prev.get("turn_cache_hit_pct")
+
+    pc = data.get("prompt_cache") or {}
+    expires_ms = parse_epoch_ms(pc.get("expires_at"))
+    cache_activity_ms = prev.get("cache_activity_ms")
+    ttl_estimated = prev.get("cache_ttl_estimated", True)
+
+    if expires_ms is not None:
+        ttl_estimated = False
+    elif cache_create > 0 or cache_read > 0:
+        cache_activity_ms = now_ms
+        ttl_estimated = True
+    else:
+        expires_ms = prev.get("cache_expires_at_ms")
+
+    session_doc = {
+        "provider": "claude",
+        "session_id": str(data.get("session_id") or sid),
+        "transcript_path": str(data.get("transcript_path") or ""),
+        "cwd": cwd,
+        "model": model,
+        "context_tokens": int(ctx_tokens or 0),
+        "window_tokens": int(ctx_size) if ctx_size else None,
+        "context_pct": round(float(used_pct), 1) if used_pct is not None else None,
+        "turn_cache_hit_pct": turn_cache_hit,
+        "cache_expires_at_ms": expires_ms,
+        "cache_activity_ms": cache_activity_ms,
+        "cache_ttl_estimated": ttl_estimated,
+        "cost_usd": (data.get("cost") or {}).get("total_cost_usd"),
+        "updated_at_ms": now_ms,
+        **env_context(),
+    }
+    atomic_write_json(sess_path, session_doc)
+
+    rl = data.get("rate_limits") or {}
+    windows = {}
+    for src_key, dst_key, w_min, label in (
+        ("five_hour", "5h", 300, "5h"),
+        ("seven_day", "7d", 10080, "7d"),
+    ):
+        raw_w = rl.get(src_key)
+        if not isinstance(raw_w, dict):
+            continue
+        u_pct = raw_w.get("used_percentage")
+        r_ms = parse_epoch_ms(raw_w.get("resets_at"))
+        if u_pct is None:
+            continue
+        windows[dst_key] = {
+            "key": dst_key,
+            "label": label,
+            "used_pct": max(0.0, min(100.0, float(u_pct))),
+            "resets_at_ms": r_ms,
+            "window_minutes": w_min,
+        }
+
+    if windows:
+        limits_doc = {
+            "provider": "claude",
+            "source": "claude statusLine",
+            "updated_at_ms": now_ms,
+            "windows": windows,
+        }
+        atomic_write_json(cdir / "limits.json", limits_doc)
+        append_history(cdir / "history.json", now_ms, windows)
+
+    ttl_text = ""
+    if expires_ms and expires_ms > now_ms:
+        ttl_text = f"({fmt_ttl_min_sec(int((expires_ms - now_ms) / 1000))})"
+    elif cache_activity_ms and (cache_activity_ms + 300_000) > now_ms:
+        ttl_text = f"(~{fmt_ttl_min_sec(int((cache_activity_ms + 300_000 - now_ms) / 1000))})"
+
+    return format_statusline(model, used_pct, ctx_tokens, ctx_size, turn_cache_hit, ttl_text)
+
+
+def resolve_agy_meta(qk: str) -> dict:
+    if qk in AGY_WINDOW_META:
+        return AGY_WINDOW_META[qk]
+    low = qk.lower()
+    w_min = 300 if "5h" in low else 10080
+    group = "gemini" if "gemini" in low else ("3p" if "3p" in low else None)
+    g_label = "Gemini" if group == "gemini" else ("Claude/GPT" if group == "3p" else None)
+    label = "5h" if "5h" in low else ("7d" if "weekly" in low or "7d" in low else qk)
+    return {"label": label, "group": group, "group_label": g_label, "window_minutes": w_min}
+
+
+def handle_agy(data: dict, root: Path, now_ms: int) -> str:
+    adir = root / "agy"
+    cid = sanitize_id(str(data.get("conversation_id") or ""), f"anon-{os.getppid()}")
+    sess_path = adir / "sessions" / f"{cid}.json"
+    prev = read_json(sess_path, {})
+
+    ws = data.get("workspace") or {}
+    cwd = str(ws.get("current_dir") or data.get("cwd") or "")
+    model_obj = data.get("model") or {}
+    model = str(model_obj.get("display_name") or model_obj.get("id") or "")
+
+    cw = data.get("context_window") or {}
+    ctx_tokens = int(cw.get("total_input_tokens") or 0)
+    ctx_size = cw.get("context_window_size")
+    used_pct = round(ctx_tokens / float(ctx_size) * 100.0, 1) if ctx_size and ctx_size > 0 else None
+
+    cur = cw.get("current_usage") or {}
+    cur_in = cur.get("input_tokens") or 0
+    cache_create = cur.get("cache_creation_input_tokens") or 0
+    cache_read = cur.get("cache_read_input_tokens") or 0
+    denom = cur_in + cache_create + cache_read
+    if denom > 0:
+        turn_cache_hit = round(cache_read / denom * 100.0, 1)
+    else:
+        turn_cache_hit = prev.get("turn_cache_hit_pct")
+
+    quota_raw = data.get("quota") or {}
+    windows = {}
+    for qk, qw in quota_raw.items():
+        if not isinstance(qw, dict):
+            continue
+        rem = qw.get("remaining_fraction")
+        if rem is None:
+            continue
+        meta = resolve_agy_meta(qk)
+        used = max(0.0, min(100.0, (1.0 - float(rem)) * 100.0))
+        windows[qk] = {
+            "key": qk,
+            "label": meta["label"],
+            "group": meta["group"],
+            "group_label": meta["group_label"],
+            "used_pct": round(used, 2),
+            "resets_at_ms": parse_epoch_ms(qw.get("reset_time")),
+            "window_minutes": meta["window_minutes"],
+        }
+
+    session_doc = {
+        "provider": "agy",
+        "session_id": str(data.get("conversation_id") or cid),
+        "cwd": cwd,
+        "model": model,
+        "context_tokens": ctx_tokens,
+        "window_tokens": int(ctx_size) if ctx_size else None,
+        "context_pct": used_pct,
+        "turn_cache_hit_pct": turn_cache_hit,
+        "plan_tier": str(data.get("plan_tier") or ""),
+        "email": str(data.get("email") or ""),
+        "updated_at_ms": now_ms,
+        **env_context(),
+    }
+    atomic_write_json(sess_path, session_doc)
+
+    if windows or data.get("email") or data.get("plan_tier"):
+        limits_doc = {
+            "provider": "agy",
+            "source": "agy statusLine",
+            "identity": str(data.get("email") or ""),
+            "plan": str(data.get("plan_tier") or ""),
+            "updated_at_ms": now_ms,
+            "windows": windows,
+        }
+        atomic_write_json(adir / "limits.json", limits_doc)
+        append_history(adir / "history.json", now_ms, windows)
+
+    return format_statusline(model, used_pct, ctx_tokens, ctx_size, turn_cache_hit)
+
+
+def main() -> int:
+    mode = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
+    if mode not in ("claude", "agy"):
+        return 0
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return 0
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return 0
+    except Exception:
+        return 0
+
+    now_ms = int(time.time() * 1000)
+    root = state_root()
+    try:
+        line = handle_claude(data, root, now_ms) if mode == "claude" else handle_agy(data, root, now_ms)
+        if line:
+            print(line)
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

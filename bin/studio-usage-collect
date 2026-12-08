@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""
+Local usage, pace, prompt-cache, and optional proxy-badge collector for Herdr Studio.
+Reads only local snapshots under ~/.local/state/herdr-studio/usage, ~/.claude*,
+and optional ~/.config/herdr-studio/isolation.json. Never calls external APIs.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "herdr-studio" / "usage"
+DEFAULT_ISOLATION_CFG = Path.home() / ".config" / "herdr-studio" / "isolation.json"
+STALE_THRESHOLD_MS = 30 * 60 * 1000
+MAX_SESSION_AGE_MS = 24 * 3600 * 1000
+ALERT_THRESHOLDS = (20, 10, 5)
+
+AGY_WINDOW_META = {
+    "gemini-5h": {"label": "5h", "group": "gemini", "groupLabel": "Gemini", "groupSub": "", "windowMinutes": 300},
+    "gemini-weekly": {"label": "7d", "group": "gemini", "groupLabel": "Gemini", "groupSub": "", "windowMinutes": 10080},
+    "3p-5h": {"label": "5h", "group": "3p", "groupLabel": "Claude/GPT", "groupSub": "3rd-party", "windowMinutes": 300},
+    "3p-weekly": {"label": "7d", "group": "3p", "groupLabel": "Claude/GPT", "groupSub": "3rd-party", "windowMinutes": 10080},
+}
+
+
+def state_root() -> Path:
+    custom = os.environ.get("HERDR_STUDIO_USAGE_DIR", "").strip()
+    return Path(custom).expanduser() if custom else DEFAULT_STATE_DIR
+
+
+def isolation_cfg_path() -> Path:
+    custom = os.environ.get("HERDR_STUDIO_ISOLATION_CONFIG", "").strip()
+    return Path(custom).expanduser() if custom else DEFAULT_ISOLATION_CFG
+
+
+def read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def fmt_tokens(n: int | float | None) -> str:
+    if not n or n <= 0:
+        return "0"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}m"
+    if n >= 1_000:
+        return f"{round(n / 1_000)}k"
+    return str(int(n))
+
+
+def compute_window_metrics(raw_w: dict, history: list, now_ms: int) -> dict:
+    used = max(0.0, min(100.0, float(raw_w.get("used_pct") or 0.0)))
+    left = max(0.0, min(100.0, 100.0 - used))
+    resets_at_ms = raw_w.get("resets_at_ms")
+    if not resets_at_ms or resets_at_ms <= 0:
+        resets_at_ms = None
+    w_min = int(raw_w.get("window_minutes") or 300)
+    w_ms = w_min * 60 * 1000
+
+    resets_in_sec = None
+    elapsed_pct = None
+    pace_ratio = None
+    empty_in_sec = None
+
+    if resets_at_ms:
+        resets_in_sec = max(0, int((resets_at_ms - now_ms) / 1000))
+        start_ms = resets_at_ms - w_ms
+        elapsed_ms = max(0, min(w_ms, now_ms - start_ms))
+        elapsed_pct = round(elapsed_ms / w_ms * 100.0, 1)
+
+        if elapsed_pct >= 2.0 and used > 0:
+            pace_ratio = round(used / elapsed_pct, 2)
+        elif elapsed_pct > 0 and used == 0:
+            pace_ratio = 0.0
+
+        # Estimate burn rate from recorded history inside the active window
+        key = raw_w.get("key")
+        pts = []
+        for p in history:
+            if not isinstance(p, dict):
+                continue
+            ts = p.get("ts_ms") or 0
+            w_entry = (p.get("windows") or {}).get(key)
+            if ts >= start_ms and isinstance(w_entry, dict) and w_entry.get("used_pct") is not None:
+                pts.append((ts, float(w_entry["used_pct"])))
+
+        eta = None
+        if len(pts) >= 2:
+            last_ts, last_used = pts[-1]
+            recent = [pt for pt in pts if last_ts - pt[0] <= 3600_000]
+            base_ts, base_used = recent[0] if len(recent) >= 2 else pts[0]
+            dt_ms = last_ts - base_ts
+            d_used = last_used - base_used
+            if dt_ms >= 120_000 and d_used > 0.05:
+                rate_per_sec = d_used / (dt_ms / 1000.0)
+                eta = left / rate_per_sec
+
+        # Fallback to window average pace when history is still sparse
+        if eta is None and elapsed_ms >= 300_000 and used >= 2.0:
+            avg_rate = used / (elapsed_ms / 1000.0)
+            if avg_rate > 0:
+                eta = left / avg_rate
+
+        if eta is not None and left > 0 and eta < resets_in_sec:
+            empty_in_sec = max(60, int(eta))
+
+    if empty_in_sec is not None or (pace_ratio is not None and pace_ratio > 1.35):
+        pace_state = "fast"
+    elif pace_ratio is not None and pace_ratio > 1.05:
+        pace_state = "warm"
+    else:
+        pace_state = "ok"
+
+    return {
+        "key": raw_w.get("key"),
+        "label": raw_w.get("label"),
+        "group": raw_w.get("group"),
+        "groupLabel": raw_w.get("groupLabel"),
+        "groupSub": raw_w.get("groupSub") or "",
+        "usedPct": round(used, 1),
+        "leftPct": round(left, 1),
+        "resetsAtMs": resets_at_ms,
+        "resetsInSec": resets_in_sec,
+        "windowMinutes": w_min,
+        "elapsedPct": elapsed_pct,
+        "paceRatio": pace_ratio,
+        "paceState": pace_state,
+        "emptyInSec": empty_in_sec,
+    }
+
+
+def read_optional_isolation(skip_isolation: bool) -> dict:
+    """
+    Reads optional ~/.config/herdr-studio/isolation.json and queries statusCommand if present.
+    Returns { "claude": null, "agy": null } when unconfigured.
+    """
+    none_map = {"claude": None, "agy": None}
+    if skip_isolation:
+        return none_map
+    cfg_path = isolation_cfg_path()
+    if not cfg_path.is_file():
+        return none_map
+
+    cfg = read_json(cfg_path, {})
+    if not isinstance(cfg, dict):
+        return none_map
+    providers_cfg = cfg.get("providers") or {}
+    if not isinstance(providers_cfg, dict) or not providers_cfg:
+        return none_map
+
+    cmd = cfg.get("statusCommand")
+    timeout_sec = float(cfg.get("timeoutSec") or 1.8)
+    by_group = {}
+    up_global = False
+
+    if isinstance(cmd, list) and cmd:
+        argv = [os.path.expanduser(str(cmd[0])), *[str(x) for x in cmd[1:]]]
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_sec)
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                if data.get("available"):
+                    up_global = True
+                    by_group = {g.get("name"): g for g in (data.get("groups") or []) if isinstance(g, dict)}
+        except Exception:
+            up_global = False
+
+    out = {}
+    for pid in ("claude", "agy"):
+        pcfg = providers_cfg.get(pid)
+        if not isinstance(pcfg, dict):
+            out[pid] = None
+            continue
+        group_name = str(pcfg.get("group") or "")
+        g = by_group.get(group_name) or {}
+        now_node = str(g.get("now") or "")
+        delay = 0
+        for item in g.get("items") or []:
+            if item.get("name") == now_node:
+                delay = int(item.get("delay") or 0)
+                break
+        out[pid] = {
+            "profile": str(pcfg.get("profile") or pid.upper()),
+            "tz": str(pcfg.get("tz") or ""),
+            "up": up_global,
+            "node": now_node,
+            "delay": delay,
+        }
+    return out
+
+
+def collect_claude_provider(root: Path, isolation: dict | None, now_ms: int) -> dict:
+    cdir = root / "claude"
+    limits = read_json(cdir / "limits.json", {}) or {}
+    history = read_json(cdir / "history.json", []) or []
+    claude_json = read_json(Path.home() / ".claude.json", {}) or {}
+
+    identity = ""
+    plan = ""
+    oauth = claude_json.get("oauthAccount") or {}
+    if isinstance(oauth, dict):
+        identity = str(oauth.get("emailAddress") or "")
+    sub_type = claude_json.get("subscriptionType") or claude_json.get("billingType")
+    if isinstance(sub_type, str) and sub_type:
+        plan = sub_type.capitalize()
+
+    windows_map = dict(limits.get("windows") or {})
+    updated_at_ms = limits.get("updated_at_ms") or 0
+    source = str(limits.get("source") or "claude statusLine")
+
+    if not windows_map and isinstance(claude_json.get("cachedUsageUtilization"), dict):
+        cu = claude_json["cachedUsageUtilization"]
+        source = "~/.claude.json"
+        for src_k, dst_k, w_min, label in (("five_hour", "5h", 300, "5h"), ("seven_day", "7d", 10080, "7d")):
+            w = cu.get(src_k)
+            if isinstance(w, dict) and w.get("utilization") is not None:
+                windows_map[dst_k] = {
+                    "key": dst_k,
+                    "label": label,
+                    "used_pct": float(w["utilization"]),
+                    "resets_at_ms": w.get("resets_at") * 1000 if w.get("resets_at") else None,
+                    "window_minutes": w_min,
+                }
+
+    windows = []
+    for k in ("5h", "7d"):
+        if k in windows_map:
+            windows.append(compute_window_metrics(windows_map[k], history, now_ms))
+
+    if not windows:
+        status = "no-data"
+        stale_min = None
+    else:
+        age_ms = max(0, now_ms - updated_at_ms) if updated_at_ms else 0
+        stale_min = int(age_ms / 60_000) if updated_at_ms else None
+        status = "stale" if (updated_at_ms and age_ms > STALE_THRESHOLD_MS) else "ok"
+
+    return {
+        "id": "claude",
+        "label": "Claude",
+        "icon": "icons/claude.svg",
+        "status": status,
+        "source": source if windows else "none",
+        "identity": identity,
+        "plan": plan,
+        "updatedAtMs": updated_at_ms or None,
+        "staleMinutes": stale_min,
+        "windows": windows,
+        "isolation": isolation,
+        "hint": "Limits appear after the first Claude Code turn" if status == "no-data" else "",
+    }
+
+
+def normalize_agy_window(key: str, raw_w: dict) -> dict:
+    if key in AGY_WINDOW_META:
+        meta = AGY_WINDOW_META[key]
+    else:
+        low = key.lower()
+        meta = {
+            "label": "5h" if "5h" in low else ("7d" if "weekly" in low or "7d" in low else key),
+            "group": "gemini" if "gemini" in low else ("3p" if "3p" in low else None),
+            "groupLabel": "Gemini" if "gemini" in low else ("Claude/GPT" if "3p" in low else None),
+            "groupSub": "3rd-party" if "3p" in low else "",
+            "windowMinutes": 300 if "5h" in low else 10080,
+        }
+    return {
+        **raw_w,
+        "key": key,
+        "label": meta["label"],
+        "group": meta["group"],
+        "groupLabel": meta["groupLabel"],
+        "groupSub": meta["groupSub"],
+        "window_minutes": meta["windowMinutes"],
+    }
+
+
+def collect_agy_provider(root: Path, isolation: dict | None, now_ms: int) -> dict:
+    adir = root / "agy"
+    limits = read_json(adir / "limits.json", {}) or {}
+    history = read_json(adir / "history.json", []) or []
+
+    windows_map = dict(limits.get("windows") or {})
+    updated_at_ms = limits.get("updated_at_ms") or 0
+    identity = str(limits.get("identity") or "")
+    plan = str(limits.get("plan") or "")
+    source = str(limits.get("source") or "agy statusLine")
+
+    windows = []
+    preferred = ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"]
+    ordered_keys = [k for k in preferred if k in windows_map] + [k for k in windows_map if k not in preferred]
+    for k in ordered_keys:
+        norm = normalize_agy_window(k, windows_map[k])
+        windows.append(compute_window_metrics(norm, history, now_ms))
+
+    if not windows:
+        status = "no-data"
+        stale_min = None
+    else:
+        age_ms = max(0, now_ms - updated_at_ms) if updated_at_ms else 0
+        stale_min = int(age_ms / 60_000) if updated_at_ms else None
+        status = "stale" if (updated_at_ms and age_ms > STALE_THRESHOLD_MS) else "ok"
+
+    return {
+        "id": "agy",
+        "label": "Antigravity",
+        "icon": "icons/antigravity.svg",
+        "status": status,
+        "source": source if windows else "none",
+        "identity": identity,
+        "plan": plan,
+        "updatedAtMs": updated_at_ms or None,
+        "staleMinutes": stale_min,
+        "windows": windows,
+        "isolation": isolation,
+        "hint": "In agy, run:\n/statusline ~/.local/bin/studio-usage-hook agy" if status == "no-data" else "",
+    }
+
+
+def read_claude_transcript_stats(transcript_path: Path) -> dict | None:
+    """Reads the tail of a Claude JSONL transcript for cumulative cache hit rate and context."""
+    if not transcript_path.is_file():
+        return None
+    try:
+        size = transcript_path.stat().st_size
+        with transcript_path.open("rb") as fh:
+            if size > 1_048_576:
+                fh.seek(-1_048_576, os.SEEK_END)
+                fh.readline()
+            lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+    except Exception:
+        return None
+
+    sum_in = 0
+    sum_create = 0
+    sum_read = 0
+    last_ctx = 0
+    last_model = ""
+
+    for line in lines:
+        if '"usage"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        usage = msg.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        u_in = int(usage.get("input_tokens") or 0)
+        u_cr = int(usage.get("cache_creation_input_tokens") or 0)
+        u_rd = int(usage.get("cache_read_input_tokens") or 0)
+        if u_in + u_cr + u_rd <= 0:
+            continue
+        sum_in += u_in
+        sum_create += u_cr
+        sum_read += u_rd
+        last_ctx = u_in + u_cr + u_rd
+        if isinstance(msg.get("model"), str) and msg["model"]:
+            last_model = msg["model"]
+
+    denom = sum_in + sum_create + sum_read
+    if denom <= 0:
+        return None
+    return {
+        "cache_hit_pct": round(sum_read / denom * 100.0, 1),
+        "last_ctx": last_ctx,
+        "model": last_model,
+    }
+
+
+def load_sessions(dir_path: Path, now_ms: int) -> list[dict]:
+    sdir = dir_path / "sessions"
+    if not sdir.is_dir():
+        return []
+    out = []
+    for f in sdir.glob("*.json"):
+        doc = read_json(f)
+        if not isinstance(doc, dict):
+            continue
+        ts = doc.get("updated_at_ms") or 0
+        if now_ms - ts <= MAX_SESSION_AGE_MS or doc.get("herdr_terminal"):
+            out.append(doc)
+    out.sort(key=lambda x: x.get("updated_at_ms") or 0, reverse=True)
+    return out
+
+
+def normalize_agent_id(raw: str) -> str:
+    val = (raw or "").strip().lower()
+    if "claude" in val:
+        return "claude"
+    if val in ("agy", "antigravity", "antigravity-cli"):
+        return "agy"
+    return val
+
+
+def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
+    claude_sessions = load_sessions(root / "claude", now_ms)
+    agy_sessions = load_sessions(root / "agy", now_ms)
+    out = []
+
+    for p in panes:
+        if not isinstance(p, dict):
+            continue
+        pane_id = str(p.get("paneId") or "")
+        agent = normalize_agent_id(str(p.get("agent") or ""))
+        if agent not in ("claude", "agy") or not pane_id:
+            continue
+        bare_id = pane_id.split("/")[-1]
+        cwd = str(p.get("cwd") or "")
+        pool = claude_sessions if agent == "claude" else agy_sessions
+
+        matched = next((s for s in pool if s.get("herdr_terminal") == bare_id), None)
+        if matched is None and cwd:
+            matched = next((s for s in pool if s.get("cwd") == cwd and (now_ms - (s.get("updated_at_ms") or 0) <= MAX_SESSION_AGE_MS)), None)
+
+        if matched is None:
+            continue
+
+        ctx_tokens = matched.get("context_tokens") or 0
+        win_tokens = matched.get("window_tokens")
+        ctx_pct = matched.get("context_pct")
+        model = str(matched.get("model") or "")
+        cache_hit = matched.get("turn_cache_hit_pct")
+
+        if agent == "claude":
+            tpath = matched.get("transcript_path")
+            if tpath:
+                tstats = read_claude_transcript_stats(Path(tpath))
+                if tstats:
+                    cache_hit = tstats["cache_hit_pct"]
+                    if not ctx_tokens and tstats["last_ctx"]:
+                        ctx_tokens = tstats["last_ctx"]
+                    if not model and tstats["model"]:
+                        model = tstats["model"]
+
+        if ctx_pct is None and win_tokens and ctx_tokens:
+            ctx_pct = round(ctx_tokens / float(win_tokens) * 100.0, 1)
+
+        cache_ttl_sec = None
+        cache_warm = False
+        ttl_est = bool(matched.get("cache_ttl_estimated"))
+        exp_ms = matched.get("cache_expires_at_ms")
+        act_ms = matched.get("cache_activity_ms")
+        if exp_ms:
+            cache_ttl_sec = int((exp_ms - now_ms) / 1000)
+            cache_warm = cache_ttl_sec > 0
+            ttl_est = False
+        elif act_ms:
+            cache_ttl_sec = int((act_ms + 300_000 - now_ms) / 1000)
+            cache_warm = cache_ttl_sec > 0
+            ttl_est = True
+
+        cache_band = None
+        if cache_hit is not None:
+            cache_band = "high" if cache_hit >= 80.0 else ("mid" if cache_hit >= 50.0 else "low")
+
+        ctx_short = ""
+        if ctx_pct is not None and ctx_tokens:
+            ctx_short = f"⛁ {round(float(ctx_pct))}% ({fmt_tokens(ctx_tokens)})"
+        elif ctx_tokens:
+            ctx_short = f"⛁ {fmt_tokens(ctx_tokens)}"
+
+        out.append({
+            "paneId": pane_id,
+            "agent": agent,
+            "label": str(p.get("label") or agent),
+            "model": model,
+            "contextTokens": ctx_tokens,
+            "windowTokens": win_tokens,
+            "contextPct": ctx_pct,
+            "contextShort": ctx_short,
+            "cacheHitPct": cache_hit,
+            "cacheTtlSec": cache_ttl_sec,
+            "cacheWarm": cache_warm,
+            "cacheTtlEstimated": ttl_est,
+            "cacheBand": cache_band,
+            "updatedAtMs": matched.get("updated_at_ms"),
+        })
+
+    return out
+
+
+def build_summary(providers: list[dict]) -> dict:
+    min_left = None
+    min_window = ""
+    min_provider = ""
+    min_provider_label = ""
+    alerts = []
+
+    for prov in providers:
+        if prov.get("status") == "no-data":
+            continue
+        for w in prov.get("windows") or []:
+            left = w.get("leftPct")
+            if left is None:
+                continue
+            w_label = f"{w['groupLabel']} {w['label']}" if w.get("groupLabel") else str(w.get("label") or "")
+            if min_left is None or left < min_left:
+                min_left = left
+                min_window = w_label
+                min_provider = str(prov.get("id") or "")
+                min_provider_label = str(prov.get("label") or "")
+
+            if prov.get("status") == "stale":
+                continue
+            crossed = [t for t in ALERT_THRESHOLDS if left <= t]
+            if crossed:
+                t = min(crossed)
+                r_ms = w.get("resetsAtMs")
+                r_sec = int(r_ms // 1000) if r_ms and r_ms > 0 else 0
+                alerts.append({
+                    "key": f"{prov['id']}:{w['key']}:{r_sec}:{t}",
+                    "provider": prov["id"],
+                    "providerLabel": prov["label"],
+                    "window": w_label,
+                    "threshold": t,
+                    "leftPct": left,
+                    "resetsInSec": w.get("resetsInSec"),
+                })
+
+    return {
+        "minLeftPct": min_left,
+        "minWindowLabel": min_window,
+        "minProvider": min_provider,
+        "minProviderLabel": min_provider_label,
+        "alerts": alerts,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Collect agent usage metrics for Herdr Studio")
+    parser.add_argument("--panes", default="[]", help="JSON array of open agent panes")
+    parser.add_argument("--no-isolation", action="store_true", help="Skip optional isolation.json statusCommand")
+    args = parser.parse_args()
+
+    try:
+        panes = json.loads(args.panes)
+        if not isinstance(panes, list):
+            panes = []
+    except Exception:
+        panes = []
+
+    now_ms = int(time.time() * 1000)
+    root = state_root()
+    iso = read_optional_isolation(args.no_isolation)
+
+    providers = [
+        collect_claude_provider(root, iso["claude"], now_ms),
+        collect_agy_provider(root, iso["agy"], now_ms),
+    ]
+    sessions = collect_sessions(root, panes, now_ms)
+    summary = build_summary(providers)
+
+    report = {
+        "version": 1,
+        "generatedAtMs": now_ms,
+        "providers": providers,
+        "sessions": sessions,
+        "summary": summary,
+    }
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

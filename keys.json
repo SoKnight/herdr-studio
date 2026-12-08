@@ -1,0 +1,6 @@
+{
+  "layout:studio": {
+    "ctrl-shift-u": "studio-tabs.toggle-usage",
+    "ctrl-shift-g": "studio-tabs.toggle-review"
+  }
+}

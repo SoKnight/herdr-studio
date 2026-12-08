@@ -1,0 +1,16 @@
+{
+  "statusCommand": ["~/.local/bin/proxy-ctl", "status"],
+  "timeoutSec": 1.8,
+  "providers": {
+    "claude": {
+      "profile": "EU",
+      "tz": "Europe/Berlin",
+      "group": "Anthropic"
+    },
+    "agy": {
+      "profile": "US",
+      "tz": "America/New_York",
+      "group": "Google AI"
+    }
+  }
+}
