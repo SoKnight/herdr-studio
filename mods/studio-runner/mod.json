@@ -13,7 +13,15 @@
     "icons/coffee.svg",
     "icons/node.svg",
     "icons/layers.svg",
-    "icons/close.svg"
+    "icons/close.svg",
+    "icons/tool-gradle.svg",
+    "icons/tool-ktor.svg",
+    "icons/tool-kotlin.svg",
+    "icons/tool-java.svg",
+    "icons/tool-node.svg",
+    "icons/tool-pnpm.svg",
+    "icons/tool-shell.svg",
+    "icons/tool-compound.svg"
   ],
   "commands": [
     { "name": "refresh", "about": "Refresh run configurations and active executions" },

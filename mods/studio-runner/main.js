@@ -1,9 +1,10 @@
-import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { checking, exec, layout, nextCommand, notify, panes, props, run, setShared, spaces, theme, window } from "herdr";
+import { View, div, image, svg } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle, Scrollbar } from "gpui-base";
+import { checking, exec, home, layout, nextCommand, notify, panes, props, run, setShared, settings, spaces, theme, window } from "herdr";
 
 const icon = (name, size = 14) => svg(`mods/studio-runner/icons/${name}.svg`).size(size);
 const stop = (_e, cx) => cx.stop_propagation();
+const monoFont = () => settings().font_family ?? "JetBrains Mono";
 
 const findNode = (node, id) => {
   if (!node) return null;
@@ -20,20 +21,56 @@ const isBottomRunnerVisible = () => {
   return Boolean(bp && !bp.hidden && bb?.active === "runner");
 };
 
-const KIND_ICON = {
-  gradle: "gradle",
-  jvm: "coffee",
-  npm: "node",
-  compound: "layers",
-  shell: "terminal",
+const toolIconFor = cfg => {
+  if (!cfg) return "mods/studio-runner/icons/tool-shell.svg";
+  const k = cfg.kind;
+  if (k === "gradle") return "mods/studio-runner/icons/tool-gradle.svg";
+  if (k === "jvm") {
+    if (cfg.ideaType === "KtorApplicationConfigurationType" || /ktor/i.test(cfg.name || "")) {
+      return "mods/studio-runner/icons/tool-ktor.svg";
+    }
+    if ((cfg.mainClass || "").endsWith("Kt")) return "mods/studio-runner/icons/tool-kotlin.svg";
+    return "mods/studio-runner/icons/tool-java.svg";
+  }
+  if (k === "npm") {
+    return cfg.packageManager === "pnpm"
+      ? "mods/studio-runner/icons/tool-pnpm.svg"
+      : "mods/studio-runner/icons/tool-node.svg";
+  }
+  if (k === "compound") return "mods/studio-runner/icons/tool-compound.svg";
+  return "mods/studio-runner/icons/tool-shell.svg";
 };
 
-const kindColor = (kind, t) => {
-  if (kind === "gradle") return t.ansi6;
-  if (kind === "jvm") return t.accent;
-  if (kind === "npm") return t.ansi2;
-  if (kind === "compound") return t.ansi3;
-  return t.muted;
+const kindBadgeLabel = cfg => {
+  if (!cfg) return "";
+  const fmt = cfg.format === "toml" ? "TOML" : "IDEA";
+  const k = cfg.kind === "jvm"
+    ? (cfg.ideaType === "KtorApplicationConfigurationType" ? "Ktor" : "JVM")
+    : (cfg.kind === "gradle" ? "Gradle" : (cfg.kind === "npm" ? (cfg.packageManager || "npm") : (cfg.kind === "compound" ? "Compound" : "Shell")));
+  return `${fmt} · ${k}`;
+};
+
+const configSubtitle = cfg => {
+  if (!cfg) return "";
+  if (cfg.kind === "gradle") {
+    const parts = [...(cfg.tasks ?? []), ...(cfg.args ?? [])];
+    return parts.length > 0 ? parts.join(" · ") : "gradle";
+  }
+  if (cfg.kind === "jvm") {
+    const cls = (cfg.mainClass || "").split(".").pop() || cfg.mainClass || "JVM";
+    return cfg.module ? `${cls} · ${cfg.module}` : cls;
+  }
+  if (cfg.kind === "npm") return `${cfg.packageManager || "npm"} ${(cfg.args ?? []).join(" ")}`.trim();
+  if (cfg.kind === "compound") return (cfg.runs ?? []).join(" + ");
+  return cfg.commandPreview || "shell";
+};
+
+const shortPath = p => {
+  if (!p) return "";
+  const h = home();
+  if (h && p === h) return "~";
+  if (h && p.startsWith(h + "/")) return "~" + p.slice(h.length);
+  return p;
 };
 
 const SECRET_RE = /(secret|token|password|passwd|key|jwt|auth|dsn|credential)/i;
@@ -81,6 +118,7 @@ export default class StudioRunner extends View {
     this.jdks = [];
     this.runs = [];
     this.selectedConfigId = null;
+    this.hoveredConfigId = null;
     this.selectedRunId = null;
     this.inspectTab = "config"; // "config" | "logs"
     this.logText = "";
@@ -337,6 +375,12 @@ export default class StudioRunner extends View {
       .child(icon(iconName, 13.5));
   }
 
+  scrollArea(id, handle, contentEl) {
+    return div().flex_1().min_h(0).w_full().relative()
+      .child(v_flex().id(id).absolute().inset_0().overflow_y_scroll().track_scroll(handle).child(contentEl))
+      .child(Scrollbar.vertical(id).absolute().inset_0());
+  }
+
   renderHeader(t, bare, cx) {
     const repoName = this.repo ? (this.repo.split("/").filter(Boolean).pop() || this.repo) : "No repo";
     const hasJvmConfig = this.configs.some(c => c.kind === "gradle" || c.kind === "jvm");
@@ -390,74 +434,84 @@ export default class StudioRunner extends View {
   }
 
   renderLeftPane(t, cx) {
-    return v_flex().w(292).h_full().flex_none().border_r(1).border_color(t.border)
-      .child(v_flex().id("runner-left-scroll").flex_1().min_h(0).px(8).py(6).gap(6).overflow_y_scrollbar().mode("hover").track_scroll(this.leftScroll)
-        .child(h_flex().w_full().flex_none().justify_between().items_center().px(4)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`CONFIGURATIONS (${this.configs.length})`))
-          .when(this.busy, el => el.child(div().text_size(10.5).text_color(t.dim).child("Scanning…"))))
-        .when(this.configs.length === 0 && !this.busy, el => el.child(div().flex_none().p(8).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .text_size(11.5).text_color(t.dim).child("No configurations found.")))
-        .children(this.configs.map((cfg, i) => {
-          const sel = this.inspectTab === "config" && this.selectedConfigId === cfg.id;
-          const kIcon = KIND_ICON[cfg.kind] ?? "terminal";
-          const kTint = kindColor(cfg.kind, t);
-          return h_flex().id(`cfg-row-${i}`).w_full().flex_none().px(8).py(6).gap(8).items_center().rounded(7).cursor_pointer()
-            .when(sel, el => el.bg(t.selected))
-            .when(!sel, el => el.hover(s => s.bg(t.hover)))
-            .on_mouse_down("left", stop)
-            .on_click((_e, cx) => {
+    const leftInner = v_flex().w_full().px(8).py(6).gap(3)
+      .child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pb(3)
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`CONFIGURATIONS · ${this.configs.length}`))
+        .when(this.busy, el => el.child(div().text_size(10.5).text_color(t.dim).child("Scanning…"))))
+      .when(this.configs.length === 0 && !this.busy, el => el.child(div().flex_none().p(8).rounded(7).bg(t.raised).border(1).border_color(t.border)
+        .text_size(11.5).text_color(t.dim).child("No configurations found.")))
+      .children(this.configs.map((cfg, i) => {
+        const sel = this.inspectTab === "config" && this.selectedConfigId === cfg.id;
+        const hovered = this.hoveredConfigId === cfg.id;
+        const showActions = sel || hovered;
+        return h_flex().id(`cfg-row-${i}`).w_full().flex_none().px(7).py(6).gap(8).items_center().rounded(8).cursor_pointer()
+          .border(1)
+          .when(sel, el => el.bg(t.selected).border_color(t.accent + "38"))
+          .when(!sel, el => el.border_color("#00000000").hover(s => s.bg(t.hover)))
+          .on_hover((over, cx) => {
+            this.hoveredConfigId = over ? cfg.id : (this.hoveredConfigId === cfg.id ? null : this.hoveredConfigId);
+            cx.notify();
+          })
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            if (e.click_count === 2) {
               this.selectedConfigId = cfg.id;
-              this.inspectTab = "config";
-              cx.notify();
-            })
-            .child(div().size(22).flex_none().flex().items_center().justify_center().rounded(6).bg(kTint + "18").text_color(kTint)
-              .child(icon(kIcon, 13)))
-            .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(h_flex().gap(5).items_center()
-                .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(cfg.name))
-                .child(div().px(4).rounded(4).bg(t.raised).border(1).border_color(t.border).text_size(9.5)
-                  .text_color(cfg.format === "toml" ? t.accent : t.dim).child(cfg.format === "toml" ? "TOML" : "IDEA")))
-              .child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(cfg.commandPreview || cfg.kind)))
-            .child(h_flex().gap(2).flex_none().items_center()
-              .child(this.iconBtn(t, `cfg-play-${i}`, "play", `Run ${cfg.name}`, (_e, cx) => this.startConfig(cfg, "run", cx), t.ansi2))
-              .when(cfg.kind === "gradle" || cfg.kind === "jvm", el => el.child(
-                this.iconBtn(t, `cfg-prof-${i}`, "flame", `Run & Profile ${cfg.name} (JFR)`, (_e, cx) => this.startConfig(cfg, "profile", cx), t.accent)
-              )));
-        }))
-        .when(this.runs.length > 0, el => el.child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pt(6)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`EXECUTIONS (${this.runs.length})`))))
-        .children(this.runs.slice(0, 12).map((r, i) => {
-          const sel = this.inspectTab === "logs" && this.selectedRunId === r.runId;
-          const live = r.state === "live";
-          const dotColor = live ? t.ansi2 : (r.exitCode === 0 ? t.muted : t.ansi1);
-          return h_flex().id(`run-row-${i}`).w_full().flex_none().px(8).py(5).gap(7).items_center().rounded(7).cursor_pointer()
-            .when(sel, el => el.bg(t.selected))
-            .when(!sel, el => el.hover(s => s.bg(t.hover)))
-            .on_mouse_down("left", stop)
-            .on_click((_e, cx) => {
-              this.selectedRunId = r.runId;
-              this.inspectTab = "logs";
-              this.fetchLogs(r.runId, cx);
-              cx.notify();
-            })
-            .child(div().size(7).rounded_full().flex_none().bg(dotColor))
-            .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(div().w_full().truncate().text_size(12).text_color(t.foreground).child(r.configName || r.runId))
-              .child(h_flex().gap(5).items_center().text_size(10.5).text_color(t.dim)
-                .child(live ? "running" : (r.exitCode !== null && r.exitCode !== undefined ? `exit ${r.exitCode}` : (r.reason || "finished")))
-                .when(Boolean(r.jvmPid), el2 => el2.child(div().text_color(t.accent).child(`PID ${r.jvmPid}`)))
-                .when(Boolean(r.startedAtMs), el2 => el2.child(fmtAgo(r.startedAtMs)))))
-            .child(h_flex().gap(2).flex_none().items_center()
-              .when(live && Boolean(r.terminal), el2 => el2.child(
-                this.iconBtn(t, `run-stop-${i}`, "stop", "Interrupt (Ctrl+C)", (_e, cx) => this.stopRun(r, false, cx), t.ansi1)
-              ))
-              .when(live && Boolean(r.jvmPid), el2 => el2.child(
-                this.iconBtn(t, `run-prof-${i}`, "flame", `Open in Profiler (PID ${r.jvmPid})`, () => {
-                  setShared("studio.profile.targetPid", r.jvmPid);
-                  run("studio-tabs.open-profile");
-                }, t.accent)
-              )));
-        })));
+              this.startConfig(cfg, "run", cx);
+            }
+          })
+          .on_click((_e, cx) => {
+            this.selectedConfigId = cfg.id;
+            this.inspectTab = "config";
+            cx.notify();
+          })
+          .child(div().w(2.5).h(20).flex_none().rounded_full().bg(sel ? t.accent : "#00000000"))
+          .child(image(toolIconFor(cfg)).size(19).flex_none())
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().w_full().truncate().text_size(12).when(sel, e => e.font_medium()).text_color(t.foreground).child(cfg.name))
+            .child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(configSubtitle(cfg))))
+          .when(showActions, el => el.child(h_flex().gap(2).flex_none().items_center()
+            .child(this.iconBtn(t, `cfg-play-${i}`, "play", `Run ${cfg.name}`, (_e, cx) => this.startConfig(cfg, "run", cx), t.ansi2))
+            .when(cfg.kind === "gradle" || cfg.kind === "jvm", el2 => el2.child(
+              this.iconBtn(t, `cfg-prof-${i}`, "flame", `Run & Profile ${cfg.name} (JFR)`, (_e, cx) => this.startConfig(cfg, "profile", cx), t.accent)
+            ))));
+      }))
+      .when(this.runs.length > 0, el => el.child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pt(8).pb(3)
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`EXECUTIONS · ${this.runs.length}`))))
+      .children(this.runs.slice(0, 12).map((r, i) => {
+        const sel = this.inspectTab === "logs" && this.selectedRunId === r.runId;
+        const live = r.state === "live";
+        const dotColor = live ? t.ansi2 : (r.exitCode === 0 ? t.muted : t.ansi1);
+        return h_flex().id(`run-row-${i}`).w_full().flex_none().px(8).py(5).gap(7).items_center().rounded(7).cursor_pointer()
+          .when(sel, el => el.bg(t.selected))
+          .when(!sel, el => el.hover(s => s.bg(t.hover)))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => {
+            this.selectedRunId = r.runId;
+            this.inspectTab = "logs";
+            this.fetchLogs(r.runId, cx);
+            cx.notify();
+          })
+          .child(div().size(7).rounded_full().flex_none().bg(dotColor))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().w_full().truncate().text_size(12).text_color(t.foreground).child(r.configName || r.runId))
+            .child(h_flex().gap(5).items_center().text_size(10.5).text_color(t.dim)
+              .child(live ? "running" : (r.exitCode !== null && r.exitCode !== undefined ? `exit ${r.exitCode}` : (r.reason || "finished")))
+              .when(Boolean(r.jvmPid), el2 => el2.child(div().text_color(t.accent).child(`PID ${r.jvmPid}`)))
+              .when(Boolean(r.startedAtMs), el2 => el2.child(fmtAgo(r.startedAtMs)))))
+          .child(h_flex().gap(2).flex_none().items_center()
+            .when(live && Boolean(r.terminal), el2 => el2.child(
+              this.iconBtn(t, `run-stop-${i}`, "stop", "Interrupt (Ctrl+C)", (_e, cx) => this.stopRun(r, false, cx), t.ansi1)
+            ))
+            .when(live && Boolean(r.jvmPid), el2 => el2.child(
+              this.iconBtn(t, `run-prof-${i}`, "flame", `Open in Profiler (PID ${r.jvmPid})`, () => {
+                setShared("studio.profile.targetPid", r.jvmPid);
+                run("studio-tabs.open-profile");
+              }, t.accent)
+            )));
+      }));
+
+    return v_flex().w(296).h_full().flex_none().border_r(1).border_color(t.border)
+      .child(this.scrollArea("runner-left-scroll", this.leftScroll, leftInner));
   }
 
   renderConfigDetails(t, cfg, cx) {
@@ -466,49 +520,61 @@ export default class StudioRunner extends View {
         .child("Select a configuration or execution on the left.");
     }
     const envEntries = Object.entries(cfg.env ?? {});
-    return v_flex().flex_1().h_full().min_w(0)
-      .child(v_flex().id("runner-cfg-scroll").flex_1().min_h(0).px(12).py(8).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
-        .child(h_flex().w_full().min_h(26).gap(8).flex_none().items_center().justify_between()
-          .child(h_flex().gap(8).items_center().min_w(0)
-            .when(Boolean(this.currentRun()), el => el.child(this.segGroup(t, [
-              this.segBtn(t, "tab-cfg", "Config", true, () => {}),
-              this.segBtn(t, "tab-logs", "Logs", false, (_e, cx) => {
-                this.inspectTab = "logs";
-                this.fetchLogs(this.currentRun().runId, cx);
-                cx.notify();
-              }),
-            ])))
-            .child(div().text_size(12.5).font_medium().text_color(t.foreground).truncate().child(cfg.name))
-            .when(Boolean(cfg.sourcePath), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(cfg.sourcePath))))
-          .child(h_flex().gap(6).flex_none().items_center()
-            .child(this.actionBtn(t, "btn-run-primary", "▶ Run", t.ansi2, (_e, cx) => this.startConfig(cfg, "run", cx), "Run configuration"))
-            .when(cfg.kind === "gradle" || cfg.kind === "jvm", el => el.child(
-              this.actionBtn(t, "btn-run-profile", "Profile (JFR)", t.accent, (_e, cx) => this.startConfig(cfg, "profile", cx), "Launch with JFR startup recording")
-            ))))
-        .child(v_flex().w_full().flex_none().p(10).gap(5).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("COMMAND"))
-          .child(div().w_full().text_size(12).text_color(t.foreground).child(cfg.commandPreview || "(empty)"))
-          .child(h_flex().gap(14).pt(2).text_size(11).text_color(t.dim)
-            .child(`Type: ${cfg.kind}`)
-            .when(Boolean(cfg.cwd), el => el.child(`CWD: ${cfg.cwd}`))
-            .when(Boolean(cfg.jdk), el => el.child(`Config JDK: ${cfg.jdk}`))))
-        .when(Boolean(cfg.mainClass) || Boolean(cfg.module), el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("JVM TARGET"))
-          .when(Boolean(cfg.mainClass), el2 => el2.child(div().text_size(11.5).text_color(t.foreground).child(`Main: ${cfg.mainClass}`)))
-          .when(Boolean(cfg.module), el2 => el2.child(div().text_size(11.5).text_color(t.muted).child(`Module: ${cfg.module}`)))))
-        .when((cfg.envFiles?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("ENV FILES"))
-          .children((cfg.envFiles ?? []).map(f => div().text_size(11.5).text_color(t.muted).child(f)))))
-        .when(envEntries.length > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(5).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(h_flex().w_full().justify_between().items_center()
-            .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`ENVIRONMENT (${envEntries.length})`))
-            .child(this.segBtn(t, "toggle-secrets", this.showSecrets ? "Hide secrets" : "Show values", false, (_e, cx) => {
-              this.showSecrets = !this.showSecrets;
+    const pills = cfg.kind === "gradle"
+      ? [...(cfg.tasks ?? []), ...(cfg.args ?? [])]
+      : (cfg.kind === "npm" ? (cfg.args ?? []) : []);
+
+    const cfgInner = v_flex().w_full().px(14).py(10).gap(10)
+      .child(h_flex().w_full().min_h(26).gap(8).flex_none().items_center().justify_between()
+        .child(h_flex().gap(8).items_center().min_w(0)
+          .when(Boolean(this.currentRun()), el => el.child(this.segGroup(t, [
+            this.segBtn(t, "tab-cfg", "Config", true, () => {}),
+            this.segBtn(t, "tab-logs", "Logs", false, (_e, cx) => {
+              this.inspectTab = "logs";
+              this.fetchLogs(this.currentRun().runId, cx);
               cx.notify();
-            })))
-          .children(envEntries.map(([k, v]) => h_flex().w_full().gap(8).text_size(11.5)
-            .child(div().w(200).flex_none().truncate().text_color(t.muted).child(k))
-            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(this.showSecrets ? String(v) : maskValue(k, v))))))));
+            }),
+          ])))
+          .child(image(toolIconFor(cfg)).size(20).flex_none())
+          .child(div().text_size(13).font_semibold().text_color(t.foreground).truncate().child(cfg.name))
+          .child(div().px(6).h(18).flex().items_center().rounded(5).bg(t.raised).border(1).border_color(t.border)
+            .text_size(10.5).text_color(t.muted).child(kindBadgeLabel(cfg)))
+          .when(Boolean(cfg.sourcePath), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(cfg.sourcePath))))
+        .child(h_flex().gap(6).flex_none().items_center()
+          .child(this.actionBtn(t, "btn-run-primary", "▶ Run", t.ansi2, (_e, cx) => this.startConfig(cfg, "run", cx), "Run configuration"))
+          .when(cfg.kind === "gradle" || cfg.kind === "jvm", el => el.child(
+            this.actionBtn(t, "btn-run-profile", "Profile (JFR)", t.accent, (_e, cx) => this.startConfig(cfg, "profile", cx), "Launch with JFR startup recording")
+          ))))
+      .child(v_flex().w_full().flex_none().p(11).gap(8).rounded(9).bg(t.surface).border(1).border_color(t.border)
+        .when(pills.length > 0, el => el.child(h_flex().w_full().gap(5).items_center().flex_wrap()
+          .children(pills.map((tok, idx) => div().id(`tok-${idx}`).h(20).px(7).flex().items_center().rounded(5)
+            .bg(tok.startsWith("-") ? t.raised : t.accent + "1C")
+            .border(1).border_color(tok.startsWith("-") ? t.border : t.accent + "44")
+            .font_family(monoFont()).text_size(11).text_color(tok.startsWith("-") ? t.muted : t.foreground)
+            .child(tok)))))
+        .when(Boolean(cfg.mainClass) || Boolean(cfg.module), el => h_flex_wrap_jvm(el, cfg, t))
+        .child(div().w_full().px(9).py(6).rounded(6).bg(t.raised).border(1).border_color(t.border)
+          .font_family(monoFont()).text_size(11.5).text_color(t.foreground)
+          .child(cfg.commandPreview || "(empty)"))
+        .child(h_flex().gap(14).items_center().text_size(11).text_color(t.dim)
+          .when(Boolean(cfg.cwd), el => el.child(`dir: ${shortPath(cfg.cwd)}`))
+          .when(Boolean(cfg.jdk), el => el.child(`config jdk: ${cfg.jdk}`))))
+      .when((cfg.envFiles?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(11).gap(5).rounded(9).bg(t.surface).border(1).border_color(t.border)
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child("ENV FILES"))
+        .children((cfg.envFiles ?? []).map(f => div().font_family(monoFont()).text_size(11.5).text_color(t.muted).child(shortPath(f))))))
+      .when(envEntries.length > 0, el => el.child(v_flex().w_full().flex_none().p(11).gap(6).rounded(9).bg(t.surface).border(1).border_color(t.border)
+        .child(h_flex().w_full().justify_between().items_center()
+          .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`ENVIRONMENT (${envEntries.length})`))
+          .child(this.segBtn(t, "toggle-secrets", this.showSecrets ? "Hide secrets" : "Show values", false, (_e, cx) => {
+            this.showSecrets = !this.showSecrets;
+            cx.notify();
+          })))
+        .children(envEntries.map(([k, v]) => h_flex().w_full().gap(8).text_size(11.5).font_family(monoFont())
+          .child(div().w(210).flex_none().truncate().text_color(t.muted).child(k))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(this.showSecrets ? String(v) : maskValue(k, v)))))));
+
+    return v_flex().flex_1().h_full().min_w(0)
+      .child(this.scrollArea("runner-cfg-scroll", this.rightScroll, cfgInner));
   }
 
   renderRunLogs(t, r, cx) {
@@ -516,35 +582,39 @@ export default class StudioRunner extends View {
     const live = r.state === "live";
     const lines = (this.logText || "(waiting for terminal output…)").split("\n").slice(-100);
     const cfgMatch = this.configs.find(c => c.id === r.configId || c.name === r.configName);
+
+    const logsInner = v_flex().w_full().px(14).py(10).gap(8)
+      .child(h_flex().w_full().min_h(26).gap(6).flex_none().items_center().justify_between()
+        .child(h_flex().gap(8).items_center().min_w(0)
+          .when(Boolean(this.currentConfig()), el => el.child(this.segGroup(t, [
+            this.segBtn(t, "tab-cfg2", "Config", false, (_e, cx) => {
+              this.inspectTab = "config";
+              cx.notify();
+            }),
+            this.segBtn(t, "tab-logs2", "Logs", true, () => {}),
+          ])))
+          .child(div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(r.configName || r.runId))
+          .when(Boolean(r.terminal), el => el.child(div().text_size(10.5).text_color(t.dim).child(r.terminal))))
+        .child(h_flex().gap(4).flex_none().items_center()
+          .when(Boolean(r.terminal), el => el.child(this.segGroup(t, [
+            this.segBtn(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" })),
+            this.segBtn(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" })),
+            this.segBtn(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal })),
+          ])))
+          .when(live && Boolean(r.jvmPid), el => el.child(this.actionBtn(t, "log-prof", `Profile ${r.jvmPid}`, t.accent, () => {
+            setShared("studio.profile.targetPid", r.jvmPid);
+            run("studio-tabs.open-profile");
+          })))
+          .when(Boolean(cfgMatch), el => el.child(this.actionBtn(t, "log-rerun", "Rerun", t.ansi2, (_e, cx) => this.startConfig(cfgMatch, r.mode || "run", cx))))
+          .when(live, el => el.child(this.actionBtn(t, "log-stop", "Stop", t.ansi1, (_e, cx) => this.stopRun(r, false, cx))))))
+      .child(v_flex().w_full().flex_none().p(10).gap(1).rounded(9).bg(t.surface).border(1).border_color(t.border)
+        .font_family(monoFont())
+        .children(lines.map((ln, idx) => div().id(`log-ln-${idx}`).w_full().flex_none().text_size(11.5).line_height("16px")
+          .text_color(/error|exception|failed/i.test(ln) ? t.ansi1 : (/warn/i.test(ln) ? t.ansi3 : t.foreground))
+          .child(ln || " "))));
+
     return v_flex().flex_1().h_full().min_w(0)
-      .child(v_flex().id("runner-logs-scroll").flex_1().min_h(0).px(12).py(8).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
-        .child(h_flex().w_full().min_h(26).gap(6).flex_none().items_center().justify_between()
-          .child(h_flex().gap(8).items_center().min_w(0)
-            .when(Boolean(this.currentConfig()), el => el.child(this.segGroup(t, [
-              this.segBtn(t, "tab-cfg2", "Config", false, (_e, cx) => {
-                this.inspectTab = "config";
-                cx.notify();
-              }),
-              this.segBtn(t, "tab-logs2", "Logs", true, () => {}),
-            ])))
-            .child(div().truncate().text_size(12).font_medium().text_color(t.foreground).child(r.configName || r.runId))
-            .when(Boolean(r.terminal), el => el.child(div().text_size(10.5).text_color(t.dim).child(r.terminal))))
-          .child(h_flex().gap(4).flex_none().items_center()
-            .when(Boolean(r.terminal), el => el.child(this.segGroup(t, [
-              this.segBtn(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" })),
-              this.segBtn(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" })),
-              this.segBtn(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal })),
-            ])))
-            .when(live && Boolean(r.jvmPid), el => el.child(this.actionBtn(t, "log-prof", `Profile ${r.jvmPid}`, t.accent, () => {
-              setShared("studio.profile.targetPid", r.jvmPid);
-              run("studio-tabs.open-profile");
-            })))
-            .when(Boolean(cfgMatch), el => el.child(this.actionBtn(t, "log-rerun", "Rerun", t.ansi2, (_e, cx) => this.startConfig(cfgMatch, r.mode || "run", cx))))
-            .when(live, el => el.child(this.actionBtn(t, "log-stop", "Stop", t.ansi1, (_e, cx) => this.stopRun(r, false, cx))))))
-        .child(v_flex().w_full().flex_none().p(10).gap(1).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .children(lines.map((ln, idx) => div().id(`log-ln-${idx}`).w_full().flex_none().text_size(11.5).line_height("16px")
-            .text_color(/error|exception|failed/i.test(ln) ? t.ansi1 : (/warn/i.test(ln) ? t.ansi3 : t.foreground))
-            .child(ln || " ")))));
+      .child(this.scrollArea("runner-logs-scroll", this.rightScroll, logsInner));
   }
 
   render(cx) {
@@ -569,4 +639,14 @@ export default class StudioRunner extends View {
         .child(this.renderLeftPane(t, cx))
         .child(this.inspectTab === "logs" && activeRun ? this.renderRunLogs(t, activeRun, cx) : this.renderConfigDetails(t, cfg, cx))));
   }
+}
+
+function h_flex_wrap_jvm(el, cfg, t) {
+  return el.child(h_flex().gap(6).items_center().flex_wrap()
+    .when(Boolean(cfg.mainClass), e => e.child(div().px(7).h(20).flex().items_center().rounded(5)
+      .bg(t.accent + "1C").border(1).border_color(t.accent + "44")
+      .font_family(monoFont()).text_size(11).text_color(t.foreground).child(cfg.mainClass)))
+    .when(Boolean(cfg.module), e => e.child(div().px(7).h(20).flex().items_center().rounded(5)
+      .bg(t.raised).border(1).border_color(t.border)
+      .font_family(monoFont()).text_size(11).text_color(t.muted).child(cfg.module))));
 }

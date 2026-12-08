@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, Scrollbar } from "gpui-base";
 import { agents, checking, exec, hc, layout, nextCommand, notify, props, run, setShared, shared, spaces, theme, window } from "herdr";
 
 const icon = (name, size = 14) => svg(`mods/studio-profile/icons/${name}.svg`).size(size);
@@ -369,6 +369,12 @@ export default class StudioProfile extends View {
       .child(icon(iconName, 13.5));
   }
 
+  scrollArea(id, handle, contentEl) {
+    return div().flex_1().min_h(0).w_full().relative()
+      .child(v_flex().id(id).absolute().inset_0().overflow_y_scroll().track_scroll(handle).child(contentEl))
+      .child(Scrollbar.vertical(id).absolute().inset_0());
+  }
+
   renderHeader(t, bare, cx) {
     const engineLabel = this.engines.asprof ? "asprof + JFR" : (this.engines.jfr ? "JFR" : "No JDK");
     const appJvms = this.jvms.filter(j => !j.isDaemon);
@@ -416,62 +422,64 @@ export default class StudioProfile extends View {
       .child(div().text_size(9.5).text_color(t.dim).child(lbl))
       .child(div().text_size(12).font_medium().text_color(col ?? t.foreground).child(val));
 
+    const leftInner = v_flex().w_full().px(8).py(6).gap(8)
+      .child(v_flex().w_full().flex_none().p(9).gap(6).rounded(8).bg(t.surface).border(1).border_color(deadlocks > 0 ? t.ansi1 : t.border)
+        .child(h_flex().w_full().justify_between().items_center()
+          .child(div().text_size(10.5).font_medium().text_color(t.dim).child(this.selectedPid ? `LIVE JVM · PID ${this.selectedPid}` : "NO LIVE JVM"))
+          .when(Boolean(m?.uptimeSec), el => el.child(div().text_size(10.5).text_color(t.dim).child(`up ${Math.round(m.uptimeSec)}s`))))
+        .when(m?.ps?.state === "alive", el => el.child(h_flex().w_full().gap(8).pt(1)
+          .child(kpiBox("CPU", `${m.ps.cpuPct ?? 0}%`, (m.ps.cpuPct ?? 0) >= 80 ? t.ansi1 : t.ansi2))
+          .child(kpiBox("RSS", `${m.ps.rssMb ?? 0}M`, t.foreground))
+          .child(kpiBox("THREADS", `${m.threads?.total ?? 0}`, t.ansi4))))
+        .when(deadlocks > 0, el => el.child(div().text_size(11).font_medium().text_color(t.ansi1).child(`⚠ ${deadlocks} Java deadlock(s) detected`)))
+        .when(Boolean(m?.heapSummary), el => el.child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(m.heapSummary)))
+        .when(!m && !this.selectedPid, el => el.child(div().text_size(11).text_color(t.dim).child("Launch a JVM in Runner to inspect live metrics."))))
+      .child(h_flex().w_full().flex_none().justify_between().items_center().px(4)
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`SNAPSHOTS · ${this.snapshots.length}`))
+        .when(Boolean(this.baselineSnapId), el => el.child(this.segBtn(t, "clear-base", `Base: ${this.baselineSnapId.slice(0, 8)} ✕`, true, (_e, cx) => {
+          this.baselineSnapId = null;
+          this.diffResult = null;
+          cx.notify();
+        }))))
+      .when(this.snapshots.length === 0, el => el.child(div().flex_none().p(8).rounded(8).bg(t.surface).border(1).border_color(t.border)
+        .text_size(11).text_color(t.dim).child("No saved snapshots yet.")))
+      .children(this.snapshots.map((s, i) => {
+        const sel = this.selectedSnapId === s.id;
+        const isBase = this.baselineSnapId === s.id;
+        const kindTag = s.kind === "threads" ? "TD" : (s.kind === "heap" ? "HEAP" : (s.event || "JFR").toUpperCase());
+        const tagTint = s.status === "recording" ? t.ansi1 : (s.kind === "threads" ? t.ansi4 : (s.kind === "heap" ? t.ansi3 : t.accent));
+        return h_flex().id(`snap-row-${i}`).w_full().flex_none().px(8).py(5).gap(6).items_center().rounded(7).cursor_pointer()
+          .when(sel, el => el.bg(t.selected))
+          .when(!sel, el => el.hover(st => st.bg(t.hover)))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => this.selectSnapshot(s.id, cx))
+          .child(div().px(5).py(1).rounded(4).bg(tagTint + "1E").text_size(9.5).font_medium().text_color(tagTint).child(kindTag))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().w_full().truncate().text_size(11.5).text_color(t.foreground).child(s.configName || s.label || s.id))
+            .child(div().w_full().truncate().text_size(10.5).text_color(t.dim)
+              .child(`${fmtTime(s.createdAtMs)}${s.totalSamples !== undefined ? ` · ${s.totalSamples} smp` : ""}${s.threadCount !== undefined ? ` · ${s.threadCount} thr` : ""}`)))
+          .child(h_flex().gap(2).flex_none().items_center()
+            .child(this.segBtn(t, `snap-base-${i}`, "A", isBase, (_e, cx) => {
+              this.baselineSnapId = isBase ? null : s.id;
+              if (this.baselineSnapId && this.selectedSnapId && this.baselineSnapId !== this.selectedSnapId) {
+                this.loadDiff(this.baselineSnapId, this.selectedSnapId, cx);
+                this.detailTab = "diff";
+              }
+              cx.notify();
+            }, "Set as Diff Baseline A", t.accent))
+            .child(this.iconBtn(t, `snap-del-${i}`, "trash", "Delete snapshot", (_e, cx) => this.deleteSnapshot(s.id, cx), t.ansi1)));
+      }));
+
     return v_flex().w(276).h_full().flex_none().border_r(1).border_color(t.border)
-      .child(v_flex().id("prof-left-scroll").flex_1().min_h(0).px(8).py(6).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.leftScroll)
-        .child(v_flex().w_full().flex_none().p(9).gap(6).rounded(8).bg(t.raised).border(1).border_color(deadlocks > 0 ? t.ansi1 : t.border)
-          .child(h_flex().w_full().justify_between().items_center()
-            .child(div().text_size(10.5).font_medium().text_color(t.dim).child(this.selectedPid ? `LIVE JVM · PID ${this.selectedPid}` : "NO LIVE JVM"))
-            .when(Boolean(m?.uptimeSec), el => el.child(div().text_size(10.5).text_color(t.dim).child(`up ${Math.round(m.uptimeSec)}s`))))
-          .when(m?.ps?.state === "alive", el => el.child(h_flex().w_full().gap(8).pt(1)
-            .child(kpiBox("CPU", `${m.ps.cpuPct ?? 0}%`, (m.ps.cpuPct ?? 0) >= 80 ? t.ansi1 : t.ansi2))
-            .child(kpiBox("RSS", `${m.ps.rssMb ?? 0}M`, t.foreground))
-            .child(kpiBox("THREADS", `${m.threads?.total ?? 0}`, t.ansi4))))
-          .when(deadlocks > 0, el => el.child(div().text_size(11).font_medium().text_color(t.ansi1).child(`⚠ ${deadlocks} Java deadlock(s) detected`)))
-          .when(Boolean(m?.heapSummary), el => el.child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(m.heapSummary)))
-          .when(!m && !this.selectedPid, el => el.child(div().text_size(11).text_color(t.dim).child("Launch a JVM in Runner to inspect live metrics."))))
-        .child(h_flex().w_full().flex_none().justify_between().items_center().px(4)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`SNAPSHOTS (${this.snapshots.length})`))
-          .when(Boolean(this.baselineSnapId), el => el.child(this.segBtn(t, "clear-base", `Base: ${this.baselineSnapId.slice(0, 8)} ✕`, true, (_e, cx) => {
-            this.baselineSnapId = null;
-            this.diffResult = null;
-            cx.notify();
-          }))))
-        .when(this.snapshots.length === 0, el => el.child(div().flex_none().p(8).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .text_size(11).text_color(t.dim).child("No saved snapshots yet.")))
-        .children(this.snapshots.map((s, i) => {
-          const sel = this.selectedSnapId === s.id;
-          const isBase = this.baselineSnapId === s.id;
-          const kindTag = s.kind === "threads" ? "TD" : (s.kind === "heap" ? "HEAP" : (s.event || "JFR").toUpperCase());
-          const tagTint = s.status === "recording" ? t.ansi1 : (s.kind === "threads" ? t.ansi4 : (s.kind === "heap" ? t.ansi3 : t.accent));
-          return h_flex().id(`snap-row-${i}`).w_full().flex_none().px(8).py(5).gap(6).items_center().rounded(7).cursor_pointer()
-            .when(sel, el => el.bg(t.selected))
-            .when(!sel, el => el.hover(st => st.bg(t.hover)))
-            .on_mouse_down("left", stop)
-            .on_click((_e, cx) => this.selectSnapshot(s.id, cx))
-            .child(div().px(5).py(1).rounded(4).bg(tagTint + "1E").text_size(9.5).font_medium().text_color(tagTint).child(kindTag))
-            .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(div().w_full().truncate().text_size(11.5).text_color(t.foreground).child(s.configName || s.label || s.id))
-              .child(div().w_full().truncate().text_size(10.5).text_color(t.dim)
-                .child(`${fmtTime(s.createdAtMs)}${s.totalSamples !== undefined ? ` · ${s.totalSamples} smp` : ""}${s.threadCount !== undefined ? ` · ${s.threadCount} thr` : ""}`)))
-            .child(h_flex().gap(2).flex_none().items_center()
-              .child(this.segBtn(t, `snap-base-${i}`, "A", isBase, (_e, cx) => {
-                this.baselineSnapId = isBase ? null : s.id;
-                if (this.baselineSnapId && this.selectedSnapId && this.baselineSnapId !== this.selectedSnapId) {
-                  this.loadDiff(this.baselineSnapId, this.selectedSnapId, cx);
-                  this.detailTab = "diff";
-                }
-                cx.notify();
-              }, "Set as Diff Baseline A", t.accent))
-              .child(this.iconBtn(t, `snap-del-${i}`, "trash", "Delete snapshot", (_e, cx) => this.deleteSnapshot(s.id, cx), t.ansi1)));
-        })));
+      .child(this.scrollArea("prof-left-scroll", this.leftScroll, leftInner));
   }
 
   renderRowsTable(t, rows, columns, emptyText, pctFn = null, barTint = null) {
     if (!rows || rows.length === 0) {
-      return div().flex_none().p(10).rounded(8).bg(t.raised).border(1).border_color(t.border)
+      return div().flex_none().p(10).rounded(8).bg(t.surface).border(1).border_color(t.border)
         .text_size(11.5).text_color(t.dim).child(emptyText);
     }
-    return v_flex().w_full().flex_none().rounded(8).bg(t.raised).border(1).border_color(t.border).p(8).gap(4)
+    return v_flex().w_full().flex_none().rounded(8).bg(t.surface).border(1).border_color(t.border).p(8).gap(4)
       .children(rows.slice(0, 18).map((row, idx) => {
         const pct = pctFn ? Math.max(0, Math.min(100, Number(pctFn(row) || 0))) : null;
         return v_flex().id(`tbl-${idx}`).w_full().flex_none().gap(3).py(2).px(4)
@@ -482,7 +490,7 @@ export default class StudioProfile extends View {
               .truncate().text_size(11.5)
               .text_color(col.color ? col.color(row, t) : t.foreground)
               .child(String(col.get(row) ?? "")))))
-          .when(pct !== null, el => el.child(div().w_full().h(3).rounded(2).bg(t.chrome)
+          .when(pct !== null, el => el.child(div().w_full().h(3).rounded(2).bg(t.raised)
             .child(div().h_full().rounded(2).w(`${Math.max(2, pct)}%`).bg(barTint ? barTint(row, t) : t.accent))));
       }));
   }
@@ -550,7 +558,7 @@ export default class StudioProfile extends View {
       } else if (this.detailTab === "diff") {
         const d = this.diffResult;
         bodyEl = !d
-          ? div().flex_none().p(10).rounded(8).bg(t.raised).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
+          ? div().flex_none().p(10).rounded(8).bg(t.surface).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
               .child("Mark a snapshot with [A] on the left, then select target snapshot B to inspect CPU & memory deltas.")
           : v_flex().w_full().flex_none().gap(8)
               .child(div().text_size(11.5).text_color(t.muted).child(`Baseline ${d.baseline.id} → Target ${d.target.id}`))
@@ -561,7 +569,7 @@ export default class StudioProfile extends View {
               ], "No significant CPU % delta between A and B.", r => Math.abs(r.delta), (r, th) => (r.delta > 0 ? th.ansi1 : th.ansi2)));
       } else {
         bodyEl = v_flex().w_full().flex_none().gap(8)
-          .when((sum.highlights?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
+          .when((sum.highlights?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.border)
             .child(div().text_size(10.5).font_medium().text_color(t.dim).child("HIGHLIGHTS"))
             .children((sum.highlights ?? []).map(h => div().text_size(11.5).text_color(t.foreground).child(`• ${h}`)))))
           .when((sum.cpu?.topSelf?.length ?? 0) > 0, el => el.child(this.renderRowsTable(t, sum.cpu.topSelf.slice(0, 6), [
@@ -570,6 +578,8 @@ export default class StudioProfile extends View {
           ], "", r => r.pct, (r, th) => (r.pct >= 20 ? th.ansi1 : th.ansi3))));
       }
     }
+
+    const detailsInner = v_flex().w_full().px(12).py(8).gap(8).child(bodyEl);
 
     return v_flex().flex_1().h_full().min_w(0)
       .child(h_flex().w_full().h(28).px(12).gap(14).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
@@ -585,8 +595,7 @@ export default class StudioProfile extends View {
           ))
           .child(this.actionBtn(t, "send-agent", "Send to Agent", t.ansi2, (_e, cx) => this.sendToAgent(snap, cx), true, "Send snapshot summary to idle agent via hc send")))))
       .when(!snap, el => el.child(this.renderEmptySnapState(t, cx)))
-      .when(Boolean(snap), el => el.child(v_flex().id("prof-right-scroll").flex_1().min_h(0).px(12).py(8).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
-        .child(bodyEl)));
+      .when(Boolean(snap), el => el.child(this.scrollArea("prof-right-scroll", this.rightScroll, detailsInner)));
   }
 
   render(cx) {
