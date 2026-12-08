@@ -150,14 +150,61 @@ args = ["--fast"]
 
             cmd = runner.resolve_gradle_command(repo, repo, java_bin="/opt/jdk21/bin/java")
             self.assertEqual(cmd[0], "/opt/jdk21/bin/java")
+            self.assertIn("--enable-native-access=ALL-UNNAMED", cmd)
             self.assertIn(str(jar), cmd)
             self.assertEqual(cmd[-1], "org.gradle.wrapper.GradleWrapperMain")
+
+            for legacy_bin in ("/opt/jdk11/bin/java", "/opt/8.0.514.0+1-zulu/bin/java"):
+                legacy_cmd = runner.resolve_gradle_command(repo, repo, java_bin=legacy_bin)
+                self.assertEqual(legacy_cmd[0], legacy_bin)
+                self.assertNotIn("--enable-native-access=ALL-UNNAMED", legacy_cmd)
+                self.assertEqual(legacy_cmd[-1], "org.gradle.wrapper.GradleWrapperMain")
 
             gw_lf = repo / "sub" / "gradlew"
             gw_lf.parent.mkdir()
             gw_lf.write_bytes(b"#!/bin/sh\necho lf\n")
             gw_lf.chmod(0o755)
             self.assertEqual(runner.resolve_gradle_command(gw_lf.parent, repo), [str(gw_lf)])
+
+    def test_gradle_opts_native_access_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            cfg = {"name": "Gradle Task", "kind": "gradle"}
+            old_gradle_opts = os.environ.get("GRADLE_OPTS")
+            try:
+                os.environ["GRADLE_OPTS"] = "-Dorg.gradle.daemon=false"
+                for jdk_id, jdk_path in (
+                    ("25.0.5.1+2-zulu", "/opt/jdk25"),
+                    ("21.0.13.1+2-zulu", "/opt/jdk21"),
+                    ("17.0.21.1+2-zulu", "/opt/jdk17"),
+                ):
+                    eff = runner.build_effective_env(
+                        cfg,
+                        repo,
+                        {"id": jdk_id, "path": jdk_path},
+                        local_machine=False,
+                    )
+                    self.assertIn("-Dorg.gradle.daemon=false", eff["GRADLE_OPTS"])
+                    self.assertIn("--enable-native-access=ALL-UNNAMED", eff["GRADLE_OPTS"])
+
+                os.environ["GRADLE_OPTS"] = "--enable-native-access=ALL-UNNAMED -Xmx128m"
+                for jdk_id, jdk_path in (
+                    ("11.0.33.1+1-zulu", "/opt/jdk11"),
+                    ("8.0.514.0+1-zulu", "/opt/jdk8"),
+                ):
+                    eff = runner.build_effective_env(
+                        cfg,
+                        repo,
+                        {"id": jdk_id, "path": jdk_path},
+                        local_machine=False,
+                    )
+                    self.assertNotIn("--enable-native-access=ALL-UNNAMED", eff["GRADLE_OPTS"])
+                    self.assertIn("-Xmx128m", eff["GRADLE_OPTS"])
+            finally:
+                if old_gradle_opts is None:
+                    os.environ.pop("GRADLE_OPTS", None)
+                else:
+                    os.environ["GRADLE_OPTS"] = old_gradle_opts
 
 
 if __name__ == "__main__":
