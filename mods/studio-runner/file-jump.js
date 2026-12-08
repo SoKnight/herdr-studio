@@ -1,9 +1,31 @@
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, TextView } from "gpui-base";
 import { closeOverlay, exec, notify, openOverlay, props, readTextFile, settings } from "herdr";
 
 const stop = (_e, cx) => cx.stop_propagation();
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
+const escHtml = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+export function copyTextToClipboard(text, title = "Copied", machine = null, _cx = null) {
+  const payload = String(text ?? "");
+  const runCopy = () => exec("sh", [
+    "-c",
+    'if command -v wl-copy >/dev/null 2>&1; then printf "%s" "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf "%s" "$1" | xclip -selection clipboard; elif command -v pbcopy >/dev/null 2>&1; then printf "%s" "$1" | pbcopy; else exit 1; fi',
+    "_",
+    payload,
+  ], { on: machine ?? null, timeout: 4000 });
+
+  runCopy().then(res => {
+    if (res.code === 0) {
+      const preview = payload.split("\n")[0].slice(0, 72);
+      notify({ title, body: preview || "Copied to clipboard", level: "info" });
+    } else {
+      notify({ title: "Clipboard unavailable", body: "wl-copy / xclip not found", level: "warning" });
+    }
+  }).catch(e => {
+    notify({ title: "Copy failed", body: String(e?.message ?? e), level: "error" });
+  });
+}
 
 export function openFileJumpOverlay(ref, issue, repo, machine) {
   if (!ref?.path) return;
@@ -71,23 +93,7 @@ export function loadFileJump(view, cx) {
 
 function copyReference(fj, cx) {
   const refText = `${fj.path}:${fj.line}${fj.column ? `:${fj.column}` : ""}`;
-  cx.spawn(async () => {
-    try {
-      const res = await exec("sh", [
-        "-c",
-        'if command -v wl-copy >/dev/null 2>&1; then printf "%s" "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf "%s" "$1" | xclip -selection clipboard; elif command -v pbcopy >/dev/null 2>&1; then printf "%s" "$1" | pbcopy; else exit 1; fi',
-        "_",
-        refText,
-      ], { on: fj.machine ?? null, timeout: 4000 });
-      if (res.code === 0) {
-        notify({ title: "Copied reference", body: refText, level: "info" });
-      } else {
-        notify({ title: "Clipboard unavailable", body: refText, level: "warning" });
-      }
-    } catch (e) {
-      notify({ title: "Copy failed", body: String(e?.message ?? e), level: "error" });
-    }
-  });
+  copyTextToClipboard(refText, "Copied reference", fj.machine ?? null, cx);
 }
 
 function openInExternalEditor(fj, cx) {
@@ -152,7 +158,7 @@ export function renderFileJumpDialog(view, t, cx) {
           .child(String(lineNum)))
         .child(div().flex_1().min_w(0).font_family(monoFont()).text_size(12)
           .text_color(isTarget ? t.foreground : t.muted)
-          .child(rawLine || " "))
+          .child(TextView.html(`fj-txt-${lineNum}`, `<span>${escHtml(rawLine || " ")}</span>`).selectable(true)))
     );
     if (isTarget && fj.message) {
       const col = Number(fj.column) || 0;
@@ -198,7 +204,7 @@ export function renderFileJumpDialog(view, t, cx) {
       .child(div().text_size(12.5).font_medium().text_color(t.ansi1).child(data.error))
       .child(div().font_family(monoFont()).text_size(11).text_color(t.dim).child(`${fj.path}:${fj.line}`))))
     .when(!data.loading && !data.error, el => el.child(div().relative().flex_1().w_full().min_h(0)
-      .child(v_flex().id("fj-code-scroll").absolute().inset_0().py(8).overflow_y_scroll().track_scroll(view.jumpScroll)
-        .children(codeRows))
-      .child(Scrollbar.vertical("fj-code-scroll").absolute().inset_0())));
+      .child(v_flex().id("fj-code-scroll").absolute().inset_0().py(8).pr(10)
+        .overflow_y_scrollbar().mode("hover").track_scroll(view.jumpScroll)
+        .children(codeRows))));
 }

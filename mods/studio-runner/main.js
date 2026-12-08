@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, Editor, EditorState } from "gpui-base";
 import { checking, exec, home, layout, nextCommand, notify, panes, props, run, setShared, settings, spaces, terminals, theme, window } from "herdr";
-import { loadFileJump, renderFileJumpDialog } from "./file-jump.js";
+import { copyTextToClipboard, loadFileJump, renderFileJumpDialog } from "./file-jump.js";
 import { renderVisualizePane } from "./visualize.js";
 
 const icon = (name, size = 14) => svg(`mods/studio-runner/icons/${name}.svg`).size(size);
@@ -139,6 +139,8 @@ export default class StudioRunner extends View {
     this.inspectData = null;
     this.inspectBusy = false;
     this.logText = "";
+    this.logEditor = null;
+    this.logEditorValue = "";
     this.showSecrets = false;
     this.selectedJdk = localStorage.getItem("studio.runner.jdk") || ""; // "" = auto
     this.openPlace = localStorage.getItem("studio.runner.place") || "bg"; // "bg" | "down" | "tab"
@@ -183,6 +185,8 @@ export default class StudioRunner extends View {
 
   close() {
     this.closed = true;
+    this.logEditor?.release();
+    this.logEditor = null;
   }
 
   detectContext() {
@@ -431,8 +435,29 @@ export default class StudioRunner extends View {
 
   scrollArea(id, handle, contentEl) {
     return div().flex_1().min_h(0).w_full().relative()
-      .child(v_flex().id(id).absolute().inset_0().overflow_y_scroll().track_scroll(handle).child(contentEl))
-      .child(Scrollbar.vertical(id).absolute().inset_0());
+      .child(v_flex().id(id).absolute().inset_0().overflow_y_scrollbar().mode("hover").track_scroll(handle).child(contentEl));
+  }
+
+  syncLogEditor(text) {
+    if (checking()) return null;
+    const val = text || "(waiting for terminal output…)";
+    if (!this.logEditor) {
+      this.logEditor = EditorState.new({
+        language: "txt",
+        readonly: true,
+        line_numbers: false,
+        folding: false,
+        soft_wrap: true,
+        font_family: monoFont(),
+        font_size: 11.5,
+        value: val,
+      });
+      this.logEditorValue = val;
+    } else if (this.logEditorValue !== val) {
+      this.logEditor.set_value(val);
+      this.logEditorValue = val;
+    }
+    return this.logEditor;
   }
 
   renderHeader(t, bare, cx) {
@@ -664,6 +689,9 @@ export default class StudioRunner extends View {
           .child(div().size(6).rounded_full().bg(statusColor))
           .child(div().text_size(10.5).font_medium().text_color(statusColor).child(statusText))))
       .child(h_flex().gap(4).flex_none().items_center()
+        .when(activeTab === "logs" && Boolean(this.logText), el => el.child(
+          this.actionBtn(t, "log-copy-all", "Copy", t.muted, (_e, cx) => copyTextToClipboard(this.logText, "Copied logs", r.machine ?? this.machine, cx), "Copy full logs to clipboard")
+        ))
         .when(live && Boolean(r.terminal), el => el.child(this.segGroup(t, [
           this.segBtn(t, "log-split", "Split ↓", false, (_e, cx) => this.keepTerminalWhenLive(r.terminal, "down", cx), `Open ${r.terminal} split below`),
           this.segBtn(t, "log-tab", "Tab", false, (_e, cx) => this.keepTerminalWhenLive(r.terminal, "tab", cx), `Open ${r.terminal} as tab`),
@@ -690,21 +718,19 @@ export default class StudioRunner extends View {
     if (mode === "visualize") {
       return v_flex().flex_1().h_full().min_w(0).min_h(0)
         .child(header)
-        .child(renderVisualizePane(this, t, r, cx));
+        .child(renderVisualizePane(this, t, r));
     }
 
-    const lines = (this.logText || "(waiting for terminal output…)").split("\n").slice(-160);
-    const logsInner = v_flex().w_full().px(14).py(10).gap(8)
-      .child(v_flex().w_full().flex_none().p(10).gap(1).rounded(9).bg(t.surface).border(1).border_color(t.border)
-        .font_family(monoFont())
-        .children(lines.map((ln, idx) => div().id(`log-ln-${idx}`).w_full().flex_none().text_size(11.5).line_height("16px")
-          .text_color(/error|exception|failed/i.test(ln) ? t.ansi1 : (/warn/i.test(ln) ? t.ansi3 : t.foreground))
-          .child(ln || " "))));
+    const editorState = this.syncLogEditor(this.logText);
+    const body = editorState
+      ? Editor.new(editorState).font_family(monoFont()).text_size(11.5).flex_1().w_full().min_h(0)
+      : div().p(10).font_family(monoFont()).text_size(11.5).text_color(t.dim).child(this.logText || "(waiting for terminal output…)");
 
     return v_flex().flex_1().h_full().min_w(0).min_h(0)
       .child(header)
-      .child(v_flex().flex_1().w_full().min_h(0)
-        .child(this.scrollArea("runner-logs-scroll", this.rightScroll, logsInner)));
+      .child(v_flex().flex_1().w_full().min_h(0).px(14).py(10)
+        .child(v_flex().flex_1().w_full().min_h(0).p(6).rounded(9).bg(t.surface).border(1).border_color(t.border)
+          .child(body)));
   }
 
   render(cx) {
