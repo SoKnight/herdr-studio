@@ -42,10 +42,10 @@ export default class StudioUsage extends View {
       return h_flex().flex_none().h(18).px(6).gap(4).items_center().rounded(5)
         .bg(t.ansi1 + "24").text_color(t.ansi1).text_size(10.5)
         .child(div().size(5).rounded_full().bg(t.ansi1))
-        .child(`${iso.profile} · Proxy off`);
+        .child("Proxy off");
     }
     const ping = iso.delay > 0 ? ` ${iso.delay}ms` : "";
-    const node = iso.node ? `${iso.profile} · ${iso.node}${ping}` : iso.profile;
+    const node = iso.node ? `${iso.node}${ping}` : (iso.profile || "Proxy");
     return h_flex().flex_none().h(18).px(6).gap(4).items_center().rounded(5)
       .bg(t.raised).border(1).border_color(t.border)
       .text_color(t.muted).text_size(10.5)
