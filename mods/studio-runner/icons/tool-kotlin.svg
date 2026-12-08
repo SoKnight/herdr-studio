@@ -1,6 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <path d="M3.5 3.5h17l-8.5 8.5 8.5 8.5h-17V3.5Z" fill="#7F52FF" stroke="#E9D5FF" stroke-opacity="0.72" stroke-width="1.25" stroke-linejoin="round"/>
-  <path d="M3.5 20.5 12 12l8.5 8.5h-17Z" fill="#3B82F6"/>
-  <path d="M3.5 3.5h8.5L3.5 12V3.5Z" fill="#F43F5E"/>
-  <path d="M3.5 3.5h17l-8.5 8.5 8.5 8.5h-17V3.5Z" stroke="#E9D5FF" stroke-opacity="0.72" stroke-width="1.25" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 140 140">
+  <defs>
+    <linearGradient id="a" x1="500.003" x2="-.097" y1="579.106" y2="1079.206" gradientTransform="translate(15.534 -96.774) scale(.1939)" gradientUnits="userSpaceOnUse">
+      <stop offset=".003" stop-color="#e44857"/>
+      <stop offset=".469" stop-color="#c711e1"/>
+      <stop offset="1" stop-color="#7f52ff"/>
+    </linearGradient>
+  </defs>
+  <path stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2.2" paint-order="stroke" fill="url(#a)" d="M112.484 112.484H15.516V15.516h96.968L64 64Zm0 0"/>
 </svg>

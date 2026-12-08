@@ -138,6 +138,27 @@ args = ["--fast"]
                 else:
                     os.environ["HERDR_STUDIO_STATE_DIR"] = old_env
 
+    def test_crlf_gradlew_fallback_to_wrapper_jar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gw = repo / "gradlew"
+            gw.write_bytes(b"#!/bin/sh\r\necho crlf\r\n")
+            gw.chmod(0o755)
+            jar = repo / "gradle" / "wrapper" / "gradle-wrapper.jar"
+            jar.parent.mkdir(parents=True)
+            jar.write_bytes(b"PK")
+
+            cmd = runner.resolve_gradle_command(repo, repo, java_bin="/opt/jdk21/bin/java")
+            self.assertEqual(cmd[0], "/opt/jdk21/bin/java")
+            self.assertIn(str(jar), cmd)
+            self.assertEqual(cmd[-1], "org.gradle.wrapper.GradleWrapperMain")
+
+            gw_lf = repo / "sub" / "gradlew"
+            gw_lf.parent.mkdir()
+            gw_lf.write_bytes(b"#!/bin/sh\necho lf\n")
+            gw_lf.chmod(0o755)
+            self.assertEqual(runner.resolve_gradle_command(gw_lf.parent, repo), [str(gw_lf)])
+
 
 if __name__ == "__main__":
     unittest.main()

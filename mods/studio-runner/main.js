@@ -33,9 +33,9 @@ const toolIconFor = cfg => {
     return "mods/studio-runner/icons/tool-java.svg";
   }
   if (k === "npm") {
-    return cfg.packageManager === "pnpm"
-      ? "mods/studio-runner/icons/tool-pnpm.svg"
-      : "mods/studio-runner/icons/tool-node.svg";
+    if (cfg.packageManager === "pnpm") return "mods/studio-runner/icons/tool-pnpm.svg";
+    if (cfg.packageManager === "bun") return "mods/studio-runner/icons/tool-bun.svg";
+    return "mods/studio-runner/icons/tool-node.svg";
   }
   if (k === "compound") return "mods/studio-runner/icons/tool-compound.svg";
   return "mods/studio-runner/icons/tool-shell.svg";
@@ -583,6 +583,11 @@ export default class StudioRunner extends View {
     const lines = (this.logText || "(waiting for terminal output…)").split("\n").slice(-100);
     const cfgMatch = this.configs.find(c => c.id === r.configId || c.name === r.configName);
 
+    const statusColor = live ? t.ansi2 : (r.exitCode === 0 ? t.ansi2 : t.ansi1);
+    const statusText = live
+      ? (r.jvmPid ? `Running · PID ${r.jvmPid}` : "Running")
+      : (r.exitCode !== null && r.exitCode !== undefined ? (r.exitCode === 0 ? "Done (0)" : `Exit ${r.exitCode}`) : (r.reason || "Finished"));
+
     const logsInner = v_flex().w_full().px(14).py(10).gap(8)
       .child(h_flex().w_full().min_h(26).gap(6).flex_none().items_center().justify_between()
         .child(h_flex().gap(8).items_center().min_w(0)
@@ -593,13 +598,18 @@ export default class StudioRunner extends View {
             }),
             this.segBtn(t, "tab-logs2", "Logs", true, () => {}),
           ])))
-          .child(div().truncate().text_size(12.5).font_medium().text_color(t.foreground).child(r.configName || r.runId))
-          .when(Boolean(r.terminal), el => el.child(div().text_size(10.5).text_color(t.dim).child(r.terminal))))
+          .when(Boolean(cfgMatch), el => el.child(image(toolIconFor(cfgMatch)).size(18).flex_none()))
+          .child(div().truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(r.configName || r.runId))
+          .child(h_flex().h(19).px(7).gap(5).flex_none().items_center().rounded(5)
+            .bg(statusColor + "1E").border(1).border_color(statusColor + "44")
+            .when(Boolean(r.terminal), el => el.tooltip(`Terminal: ${r.terminal}`))
+            .child(div().size(6).rounded_full().bg(statusColor))
+            .child(div().text_size(10.5).font_medium().text_color(statusColor).child(statusText))))
         .child(h_flex().gap(4).flex_none().items_center()
           .when(Boolean(r.terminal), el => el.child(this.segGroup(t, [
-            this.segBtn(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" })),
-            this.segBtn(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" })),
-            this.segBtn(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal })),
+            this.segBtn(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" }), `Open ${r.terminal} split below`),
+            this.segBtn(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" }), `Open ${r.terminal} as tab`),
+            this.segBtn(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal }), `Peek ${r.terminal}`),
           ])))
           .when(live && Boolean(r.jvmPid), el => el.child(this.actionBtn(t, "log-prof", `Profile ${r.jvmPid}`, t.accent, () => {
             setShared("studio.profile.targetPid", r.jvmPid);

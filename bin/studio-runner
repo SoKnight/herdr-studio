@@ -686,18 +686,128 @@ def write_gradle_jvm_init_script(
 # Launching & Tracking Runs via herdr-core (hc)
 # ---------------------------------------------------------------------------
 
-def build_effective_env(cfg: dict, project_dir: Path, jdk_info: dict | None) -> dict[str, str]:
+def _has_crlf_shebang(path: Path) -> bool:
+    try:
+        head = path.read_bytes()[:4096]
+        return b"\r\n" in head
+    except Exception:
+        return False
+
+
+def _default_jdk_info() -> dict | None:
+    jdks = discover_jdks()
+    return resolve_jdk("current", jdks) or (jdks[0] if jdks else None)
+
+
+def resolve_java_bin(jdk_info: dict | None) -> str:
+    if jdk_info and jdk_info.get("path"):
+        cand = Path(jdk_info["path"]) / "bin" / "java"
+        if cand.is_file():
+            return str(cand)
+    jhome = os.environ.get("JAVA_HOME", "").strip()
+    if jhome and (Path(jhome) / "bin" / "java").is_file():
+        return str(Path(jhome) / "bin" / "java")
+    d_jdk = _default_jdk_info()
+    if d_jdk:
+        cand = Path(d_jdk["path"]) / "bin" / "java"
+        if cand.is_file():
+            return str(cand)
+    return "java"
+
+
+def resolve_gradle_command(cwd_dir: Path, project_dir: Path, java_bin: str = "java") -> list[str]:
+    gradlew = cwd_dir / "gradlew"
+    if not gradlew.is_file() and (project_dir / "gradlew").is_file():
+        gradlew = project_dir / "gradlew"
+    if gradlew.is_file():
+        if os.access(gradlew, os.X_OK) and not _has_crlf_shebang(gradlew):
+            return [str(gradlew)]
+        # Execute GradleWrapperMain directly when gradlew has CRLF line endings or lacks +x.
+        wrapper_jar = gradlew.parent / "gradle" / "wrapper" / "gradle-wrapper.jar"
+        if wrapper_jar.is_file():
+            return [
+                java_bin,
+                "-Xmx64m",
+                "-Xms64m",
+                "-Dorg.gradle.appname=gradlew",
+                "-classpath",
+                str(wrapper_jar),
+                "org.gradle.wrapper.GradleWrapperMain",
+            ]
+    sdkman_gradle = Path(os.environ.get("SDKMAN_DIR", str(Path.home() / ".sdkman"))).expanduser() / "candidates" / "gradle" / "current" / "bin" / "gradle"
+    if sdkman_gradle.is_file():
+        return [str(sdkman_gradle)]
+    return ["gradle"]
+
+
+def _desktop_session_env() -> dict[str, str]:
+    """Reads DISPLAY / WAYLAND_DISPLAY / XAUTHORITY / XDG_RUNTIME_DIR for local GUI launches."""
+    keys = ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY")
+    out: dict[str, str] = {}
+    missing = [k for k in keys if not os.environ.get(k)]
+    if missing:
+        try:
+            proc = subprocess.run(["systemctl", "--user", "show-environment"], text=True, capture_output=True, timeout=2.5)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k in missing and v:
+                        out[k] = v
+        except Exception:
+            pass
+    runtime_dir = out.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    out.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+    if not out.get("WAYLAND_DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        rdir = Path(runtime_dir)
+        if rdir.is_dir():
+            socks = sorted(
+                (c for c in rdir.glob("wayland-[0-9]*") if c.name.removeprefix("wayland-").isdigit() and c.is_socket()),
+                key=lambda c: c.stat().st_mtime,
+                reverse=True,
+            )
+            if socks:
+                out["WAYLAND_DISPLAY"] = socks[0].name
+    return out
+
+
+def build_effective_env(cfg: dict, project_dir: Path, jdk_info: dict | None, local_machine: bool = True) -> dict[str, str]:
     env: dict[str, str] = {}
+    if local_machine:
+        for k, v in _desktop_session_env().items():
+            if not os.environ.get(k):
+                env[k] = v
     for ef in cfg.get("envFiles") or []:
         p = Path(ef) if Path(ef).is_absolute() else project_dir / ef
         env.update(parse_env_file(p))
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
-    if jdk_info and jdk_info.get("path"):
-        jhome = jdk_info["path"]
+
+    eff_jdk = jdk_info
+    if eff_jdk is None and cfg.get("kind") in ("gradle", "jvm"):
+        eff_jdk = _default_jdk_info()
+
+    path_prefixes: list[str] = []
+    if eff_jdk and eff_jdk.get("path"):
+        jhome = eff_jdk["path"]
         env["JAVA_HOME"] = jhome
-        cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-        env["PATH"] = f"{jhome}/bin:{cur_path}"
+        path_prefixes.append(f"{jhome}/bin")
+
+    sdkman_dir = Path(os.environ.get("SDKMAN_DIR", str(Path.home() / ".sdkman"))).expanduser()
+    for tool_dir in (
+        sdkman_dir / "candidates" / "gradle" / "current" / "bin",
+        sdkman_dir / "candidates" / "maven" / "current" / "bin",
+    ):
+        if tool_dir.is_dir():
+            path_prefixes.append(str(tool_dir))
+
+    if path_prefixes:
+        cur_path = env.get("PATH") or os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+        cur_parts = cur_path.split(":")
+        add_parts = [p for p in path_prefixes if p not in cur_parts]
+        if add_parts:
+            env["PATH"] = ":".join([*add_parts, cur_path])
     return env
 
 
@@ -708,16 +818,13 @@ def build_argv_for_config(
     mode: str,
     extra_args: list[str],
     jfr_path: Path | None,
+    java_bin: str = "java",
 ) -> tuple[list[str], str, dict[str, str]]:
     kind = cfg["kind"]
     cwd = cfg.get("cwd") or str(project_dir)
 
     if kind == "gradle":
-        gradlew = Path(cwd) / "gradlew"
-        if not gradlew.is_file() and (project_dir / "gradlew").is_file():
-            gradlew = project_dir / "gradlew"
-        gradle_cmd = str(gradlew) if gradlew.is_file() else "gradle"
-        argv = [gradle_cmd]
+        argv = resolve_gradle_command(Path(cwd), project_dir, java_bin=java_bin)
         if cfg.get("vmArgs"):
             opts = " ".join(shlex.quote(x) for x in cfg["vmArgs"])
             argv.append(f"-Dorg.gradle.jvmargs={opts}")
@@ -746,9 +853,9 @@ def build_argv_for_config(
         if gradlew.is_file() or (project_dir / "build.gradle.kts").is_file() or (project_dir / "build.gradle").is_file():
             target_proj = resolve_gradle_project_path(project_dir, cfg.get("module") or "")
             init_script = write_gradle_jvm_init_script(run_id, target_proj, main_class, vm_args, prog_args, cwd)
-            gradle_cmd = str(gradlew) if gradlew.is_file() else "gradle"
+            gradle_cmd = resolve_gradle_command(project_dir, project_dir, java_bin=java_bin)
             task_path = "studioRunnerExec" if target_proj == ":" else f"{target_proj}:studioRunnerExec"
-            return [gradle_cmd, "--init-script", str(init_script), task_path], str(project_dir), {}
+            return [*gradle_cmd, "--init-script", str(init_script), task_path], str(project_dir), {}
 
         if (project_dir / "pom.xml").is_file():
             cmd = ["mvn", "compile", "exec:java", f"-Dexec.mainClass={main_class}"]
@@ -758,7 +865,7 @@ def build_argv_for_config(
             return cmd, cwd, extra_env
 
         cp = cfg.get("classpath") or "."
-        return ["java", *vm_args, "-cp", cp, main_class, *prog_args], cwd, {}
+        return [java_bin, *vm_args, "-cp", cp, main_class, *prog_args], cwd, {}
 
     if kind == "npm":
         pm = cfg.get("packageManager") or detect_node_pm(Path(cwd))
@@ -836,8 +943,9 @@ def start_single_config(
             },
         )
 
-    argv, cwd, extra_from_builder = build_argv_for_config(cfg, project_dir, run_id, mode, extra_args, jfr_path)
-    env_map = build_effective_env(cfg, project_dir, jdk_info)
+    env_map = build_effective_env(cfg, project_dir, jdk_info, local_machine=(machine is None))
+    java_bin = resolve_java_bin(jdk_info)
+    argv, cwd, extra_from_builder = build_argv_for_config(cfg, project_dir, run_id, mode, extra_args, jfr_path, java_bin=java_bin)
     env_map.update(extra_from_builder)
 
     launch_argv = argv

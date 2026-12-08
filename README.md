@@ -81,4 +81,4 @@ python3 tests/profile.test.py
 
 ## Credits
 
-Inspired by [sangit0/herdr-code-review](https://github.com/sangit0/herdr-code-review) and [senna-lang/herdr-agent-usage](https://github.com/senna-lang/herdr-agent-usage).
+Inspired by [sangit0/herdr-code-review](https://github.com/sangit0/herdr-code-review) and [senna-lang/herdr-agent-usage](https://github.com/senna-lang/herdr-agent-usage). Tool logos via [Devicon](https://devicon.dev) (MIT).

@@ -1,10 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <rect x="3" y="3" width="5.2" height="5.2" rx="1" fill="#F59E0B" stroke="#FEF3C7" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="9.4" y="3" width="5.2" height="5.2" rx="1" fill="#F59E0B" stroke="#FEF3C7" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="15.8" y="3" width="5.2" height="5.2" rx="1" fill="#F59E0B" stroke="#FEF3C7" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="9.4" y="9.4" width="5.2" height="5.2" rx="1" fill="#64748B" stroke="#CBD5E1" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="15.8" y="9.4" width="5.2" height="5.2" rx="1" fill="#F59E0B" stroke="#FEF3C7" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="3" y="15.8" width="5.2" height="5.2" rx="1" fill="#64748B" stroke="#CBD5E1" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="9.4" y="15.8" width="5.2" height="5.2" rx="1" fill="#64748B" stroke="#CBD5E1" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="15.8" y="15.8" width="5.2" height="5.2" rx="1" fill="#64748B" stroke="#CBD5E1" stroke-opacity="0.75" stroke-width="1"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 140 140"><path fill="#F8AB00" stroke="#FEF3C7" stroke-opacity="0.35" stroke-width="2" paint-order="stroke" d="M0 .004V40h39.996V.004Zm43.996 0V40h40V.004Zm44.008 0V40H128V.004Zm0 43.996v39.996H128V44Z"/><path fill="#94A3B8" stroke="#0F172A" stroke-opacity="0.35" stroke-width="2" paint-order="stroke" d="M43.996 44v39.996h40V44ZM0 87.996v40h39.996v-40Zm43.996 0v40h40v-40Zm44.008 0v40H128v-40Z"/></svg>

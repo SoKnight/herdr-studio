@@ -1,4 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <path d="M12 2.5 21 11.5 15.2 17.3 6.2 8.3 12 2.5Z" fill="#7F52FF" stroke="#DDD6FE" stroke-opacity="0.7" stroke-width="1.15" stroke-linejoin="round"/>
-  <path d="M3 12.5 8.8 6.7 17.8 15.7 12 21.5 3 12.5Z" fill="#FB923C" fill-opacity="0.95" stroke="#FFEDD5" stroke-opacity="0.75" stroke-width="1.15" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 140 140">
+  <defs>
+    <linearGradient id="a" x1="24.941" x2="52.306" y1="24.941" y2="52.306" gradientTransform="rotate(.104) scale(1.21905)" gradientUnits="userSpaceOnUse">
+      <stop offset=".296" stop-color="#00afff"/>
+      <stop offset=".694" stop-color="#5282ff"/>
+      <stop offset="1" stop-color="#945dff"/>
+    </linearGradient>
+    <linearGradient id="b" x1="53.151" x2="79.023" y1="53.151" y2="79.023" gradientTransform="rotate(.104) scale(1.21905)" gradientUnits="userSpaceOnUse">
+      <stop offset=".108" stop-color="#c757bc"/>
+      <stop offset=".173" stop-color="#cd5ca9"/>
+      <stop offset=".492" stop-color="#e8744f"/>
+      <stop offset=".716" stop-color="#f88316"/>
+      <stop offset=".823" stop-color="#ff8900"/>
+    </linearGradient>
+  </defs>
+  <path stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2.2" paint-order="stroke" fill="url(#a)" d="M80.457 47.543 47.543 14.629 14.629 47.543l32.914 32.914Zm0 0"/>
+  <path fill="url(#b)" d="m47.543 80.457 32.914 32.914 32.914-32.914-32.914-32.914Zm0 0"/>
+  <path d="M80.457 47.543H47.543v32.914h32.914Zm0 0"/>
 </svg>
