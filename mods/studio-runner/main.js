@@ -28,6 +28,14 @@ const KIND_ICON = {
   shell: "terminal",
 };
 
+const kindColor = (kind, t) => {
+  if (kind === "gradle") return t.ansi6;
+  if (kind === "jvm") return t.accent;
+  if (kind === "npm") return t.ansi2;
+  if (kind === "compound") return t.ansi3;
+  return t.muted;
+};
+
 const SECRET_RE = /(secret|token|password|passwd|key|jwt|auth|dsn|credential)/i;
 
 const maskValue = (k, v) => {
@@ -45,12 +53,22 @@ const fmtAgo = ms => {
 };
 
 const shortJdk = jdkId => {
-  if (!jdkId) return "";
-  const m = /^(\d+(?:\.\d+)?(?:\.\d+)?(?:-fx)?)/.exec(jdkId);
-  if (!m) return jdkId.slice(0, 12);
+  if (!jdkId) return "Auto";
   const major = jdkId.split(".")[0];
   return jdkId.includes("-fx") ? `JDK ${major}-fx` : `JDK ${major}`;
 };
+
+const STARTER_TOML = `# Herdr Studio run configurations
+# Docs: https://github.com/SoKnight/herdr-studio
+
+[defaults]
+env_files = [".env"]
+
+[[run]]
+name = "Dev Check"
+kind = "shell"
+command = "git status -sb"
+`;
 
 export default class StudioRunner extends View {
   init(_props, cx) {
@@ -77,7 +95,7 @@ export default class StudioRunner extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (this.closed) return;
-        if (cmd === "refresh") this.refreshAll(cx);
+        if (cmd === "refresh") this.refreshAll(cx, true);
         else if (cmd === "run-selected") {
           const cfg = this.currentConfig();
           if (cfg) this.startConfig(cfg, "run", cx);
@@ -148,7 +166,7 @@ export default class StudioRunner extends View {
           this.selectedConfigId = this.configs[0]?.id ?? null;
         }
         if (this.selectedRunId && this.runs.some(r => r.runId === this.selectedRunId)) {
-          if (this.inspectTab === "logs") this.fetchLogs(this.selectedRunId, cx);
+          if (this.inspectTab === "logs") await this.fetchLogsInline(this.selectedRunId);
         } else if (this.runs.length > 0 && !this.selectedRunId) {
           this.selectedRunId = this.runs[0].runId;
         }
@@ -196,6 +214,31 @@ export default class StudioRunner extends View {
       await this.fetchLogsInline(runId);
       if (!this.closed) cx.notify();
     });
+  }
+
+  createStarterToml(cx) {
+    if (!this.repo || this.closed) return;
+    const target = `${this.repo.replace(/\/+$/, "")}/studio-run.toml`;
+    cx.spawn(async cx => {
+      try {
+        const res = await exec("sh", ["-c", '[ ! -e "$1" ] && printf "%s" "$2" > "$1"', "_", target, STARTER_TOML], { on: this.machine, timeout: 6000 });
+        if (res.code !== 0) throw new Error(res.stderr || "studio-run.toml already exists");
+        notify({ title: "Created studio-run.toml", body: target, level: "info" });
+        this.refreshAll(cx, false);
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  cycleJdk(cx) {
+    const options = ["", ...this.jdks.map(j => j.id)];
+    const idx = options.indexOf(this.selectedJdk);
+    const next = options[(idx + 1) % options.length];
+    this.selectedJdk = next;
+    localStorage.setItem("studio.runner.jdk", next);
+    cx.notify();
   }
 
   startConfig(cfg, mode, cx) {
@@ -258,21 +301,36 @@ export default class StudioRunner extends View {
     return this.runs.find(r => r.runId === this.selectedRunId) ?? this.runs[0] ?? null;
   }
 
-  pill(t, id, label, active, onClick, tooltip = null, accent = null) {
-    const col = accent ?? t.accent;
-    return h_flex().id(id).h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
-      .text_size(11).when(active, el => el.bg(col + "28").text_color(col).font_medium())
-      .when(!active, el => el.bg(t.raised).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)))
-      .when(Boolean(tooltip), el => el.tooltip(tooltip))
+  segGroup(t, children) {
+    return h_flex().h(24).p(2).gap(2).flex_none().items_center().rounded(7).bg(t.raised).border(1).border_color(t.border)
+      .children(children);
+  }
+
+  segBtn(t, id, label, active, onClick, tip = null, accent = null) {
+    return h_flex().id(id).h(19).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+      .text_size(11).on_mouse_down("left", stop).on_click(onClick)
+      .when(active && !accent, e => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(active && Boolean(accent), e => e.bg(accent + "28").text_color(accent).font_medium())
+      .when(!active, e => e.text_color(t.dim).hover(s => s.text_color(t.foreground)))
+      .when(Boolean(tip), e => e.tooltip(tip))
+      .child(label);
+  }
+
+  actionBtn(t, id, label, tint, onClick, tip = null) {
+    return h_flex().id(id).h(24).px(9).gap(5).flex_none().items_center().rounded(6).cursor_pointer()
+      .bg(tint + "20").border(1).border_color(tint + "55").text_size(11).font_medium().text_color(tint)
+      .hover(s => s.bg(tint + "30").border_color(tint + "88"))
+      .when(Boolean(tip), e => e.tooltip(tip))
       .on_mouse_down("left", stop)
       .on_click(onClick)
       .child(label);
   }
 
-  iconBtn(t, id, iconName, tooltip, onClick, danger = false) {
-    return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
-      .text_color(danger ? t.ansi1 : t.muted)
-      .hover(s => s.bg(danger ? t.ansi1 + "22" : t.hover).text_color(danger ? t.ansi1 : t.foreground))
+  iconBtn(t, id, iconName, tooltip, onClick, hoverTint = null) {
+    const tint = hoverTint ?? t.foreground;
+    return div().id(id).size(24).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+      .text_color(t.muted)
+      .hover(s => s.bg(hoverTint ? hoverTint + "22" : t.hover).text_color(tint))
       .tooltip(tooltip)
       .on_mouse_down("left", stop)
       .on_click(onClick)
@@ -281,53 +339,75 @@ export default class StudioRunner extends View {
 
   renderHeader(t, cx) {
     const repoName = this.repo ? (this.repo.split("/").filter(Boolean).pop() || this.repo) : "No repo";
-    const placeBtn = (val, label, tip) => this.pill(t, `run-place-${val}`, label, this.openPlace === val, (_e, cx) => {
+    const hasJvmConfig = this.configs.some(c => c.kind === "gradle" || c.kind === "jvm");
+    const curJdkObj = this.jdks.find(j => j.id === this.selectedJdk);
+    const placeBtn = (val, label, tip) => this.segBtn(t, `run-place-${val}`, label, this.openPlace === val, (_e, cx) => {
       this.openPlace = val;
       localStorage.setItem("studio.runner.place", val);
       cx.notify();
     }, tip);
 
-    // Compact JDK pills: Auto + up to 4 installed JDKs
-    const topJdks = this.jdks.slice(0, 4);
-
-    return h_flex().w_full().h(36).px(10).gap(8).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
-      .child(h_flex().gap(6).items_center().min_w(0)
-        .child(icon("play", 14).text_color(t.ansi2))
-        .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("Runner"))
-        .child(div().px(6).py(1).rounded(5).bg(t.raised).text_size(10.5).text_color(t.muted).child(repoName))
-        .when(Boolean(this.machine), el => el.child(div().px(5).py(1).rounded(5).bg(t.accent + "22").text_size(10.5).text_color(t.accent).child(this.machine))))
+    return h_flex().w_full().h(36).px(12).gap(8).flex_none().items_center().justify_between()
+      .bg(t.chrome).border_b(1).border_color(t.border)
+      .child(h_flex().gap(8).items_center().min_w(0)
+        .child(this.segGroup(t, [
+          this.segBtn(t, "sw-runner", "Runner", true, () => {}, "Run configurations"),
+          this.segBtn(t, "sw-profiler", "Profiler", false, () => run("studio-tabs.open-profile"), "Switch to Profiler"),
+        ]))
+        .child(div().h(20).px(7).flex().items_center().rounded(6).bg(t.raised).border(1).border_color(t.border)
+          .text_size(11).text_color(t.muted).child(repoName))
+        .when(Boolean(this.machine), el => el.child(div().h(20).px(6).flex().items_center().rounded(6)
+          .bg(t.accent + "20").border(1).border_color(t.accent + "44").text_size(10.5).text_color(t.accent).child(this.machine))))
       .child(h_flex().gap(6).items_center().flex_none()
-        .when(topJdks.length > 0, el => el.child(h_flex().gap(3).items_center()
-          .child(this.pill(t, "run-jdk-auto", "JDK: Auto", !this.selectedJdk, (_e, cx) => {
-            this.selectedJdk = "";
-            localStorage.setItem("studio.runner.jdk", "");
-            cx.notify();
-          }, "Use project/config JDK"))
-          .children(topJdks.map(j => this.pill(t, `run-jdk-${j.id}`, shortJdk(j.id), this.selectedJdk === j.id, (_e, cx) => {
-            this.selectedJdk = j.id;
-            localStorage.setItem("studio.runner.jdk", j.id);
-            cx.notify();
-          }, j.path)))))
-        .child(h_flex().gap(3).items_center()
-          .child(placeBtn("down", "Split ↓", "Open run console split below agent"))
-          .child(placeBtn("tab", "Tab", "Open run console in a new tab"))
-          .child(placeBtn("bg", "Bg", "Run in background without opening a pane")))
-        .child(this.iconBtn(t, "run-refresh", "refresh", "Refresh configurations and runs", (_e, cx) => this.refreshAll(cx)))
-        .child(this.iconBtn(t, "run-close", "close", "Hide bottom panel", () => run("studio-tabs.close-bottom"))));
+        .when(hasJvmConfig && this.jdks.length > 0, el => el.child(
+          h_flex().id("run-jdk-cycle").h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+            .bg(t.raised).border(1).border_color(this.selectedJdk ? t.accent + "66" : t.border)
+            .text_size(11).text_color(this.selectedJdk ? t.accent : t.muted)
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(curJdkObj ? `Active JDK: ${curJdkObj.path} (click to cycle)` : "JDK: Auto (click to cycle SDKMAN/system JDKs)")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => this.cycleJdk(cx))
+            .child(icon("coffee", 12))
+            .child(`JDK: ${shortJdk(this.selectedJdk)}`)
+        ))
+        .child(this.segGroup(t, [
+          placeBtn("down", "Split ↓", "Open run console split below agent"),
+          placeBtn("tab", "Tab", "Open run console in a new tab"),
+          placeBtn("bg", "Bg", "Run in background without opening a pane"),
+        ]))
+        .child(h_flex().gap(2).items_center()
+          .child(this.iconBtn(t, "run-refresh", "refresh", "Refresh configurations and runs", (_e, cx) => this.refreshAll(cx, true)))
+          .child(this.iconBtn(t, "run-close", "close", "Hide bottom panel", () => run("studio-tabs.close-bottom")))));
+  }
+
+  renderEmptyState(t, cx) {
+    const repoName = this.repo ? (this.repo.split("/").filter(Boolean).pop() || this.repo) : "this directory";
+    return v_flex().flex_1().w_full().min_h(0).items_center().justify_center().p(16)
+      .child(v_flex().w_full().max_w(450).p(16).gap(10).rounded(10).bg(t.chrome).border(1).border_color(t.border)
+        .child(h_flex().gap(10).items_center()
+          .child(div().size(32).flex().items_center().justify_center().rounded(8).bg(t.raised).border(1).border_color(t.border)
+            .text_color(t.ansi2).child(icon("play", 15)))
+          .child(v_flex().gap(2).min_w(0).flex_1()
+            .child(div().text_size(13).font_medium().text_color(t.foreground).child(`No run configurations in ${repoName}`))
+            .child(div().text_size(11.5).text_color(t.dim).child("Reads .run/*.run.xml, .idea/runConfigurations/*.xml, or studio-run.toml"))))
+        .child(h_flex().gap(8).items_center().justify_between().pt(2)
+          .child(div().text_size(11).text_color(t.muted).child("Works with Gradle, Ktor/JVM, npm/pnpm/bun, and shell commands."))
+          .child(this.actionBtn(t, "btn-create-toml", "+ Create studio-run.toml", t.accent, (_e, cx) => this.createStarterToml(cx)))));
   }
 
   renderLeftPane(t, cx) {
-    return v_flex().w(300).h_full().flex_none().border_r(1).border_color(t.border)
+    return v_flex().w(292).h_full().flex_none().bg(t.chrome).border_r(1).border_color(t.border)
       .child(v_flex().id("runner-left-scroll").flex_1().min_h(0).p(8).gap(6).overflow_y_scrollbar().mode("hover").track_scroll(this.leftScroll)
-        .child(h_flex().w_full().flex_none().justify_between().items_center().px(2)
+        .child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pb(2)
           .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`CONFIGURATIONS (${this.configs.length})`))
           .when(this.busy, el => el.child(div().text_size(10.5).text_color(t.dim).child("Scanning…"))))
-        .when(this.configs.length === 0 && !this.busy, el => el.child(div().flex_none().p(8).rounded(7).bg(t.raised).text_size(11.5).text_color(t.dim)
-          .child("No .run.xml or studio-run.toml found in this folder.")))
+        .when(this.configs.length === 0 && !this.busy, el => el.child(div().flex_none().p(8).rounded(8).bg(t.raised).border(1).border_color(t.border)
+          .text_size(11.5).text_color(t.dim).child("No configurations found.")))
         .children(this.configs.map((cfg, i) => {
           const sel = this.inspectTab === "config" && this.selectedConfigId === cfg.id;
           const kIcon = KIND_ICON[cfg.kind] ?? "terminal";
-          return h_flex().id(`cfg-row-${i}`).w_full().flex_none().px(8).py(6).gap(7).items_center().rounded(7).cursor_pointer()
+          const kTint = kindColor(cfg.kind, t);
+          return h_flex().id(`cfg-row-${i}`).w_full().flex_none().px(8).py(6).gap(8).items_center().rounded(8).cursor_pointer()
             .when(sel, el => el.bg(t.selected))
             .when(!sel, el => el.hover(s => s.bg(t.hover)))
             .on_mouse_down("left", stop)
@@ -336,26 +416,27 @@ export default class StudioRunner extends View {
               this.inspectTab = "config";
               cx.notify();
             })
-            .child(icon(kIcon, 14).flex_none().text_color(sel ? t.foreground : t.muted))
+            .child(div().size(24).flex_none().flex().items_center().justify_center().rounded(6).bg(kTint + "18").text_color(kTint)
+              .child(icon(kIcon, 13)))
             .child(v_flex().flex_1().min_w(0).gap(1)
               .child(h_flex().gap(5).items_center()
                 .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(cfg.name))
-                .child(div().px(4).rounded(4).bg(t.raised).text_size(9.5).text_color(cfg.format === "toml" ? t.accent : t.dim)
-                  .child(cfg.format === "toml" ? "TOML" : "IDEA")))
+                .child(div().px(4).rounded(4).bg(t.raised).border(1).border_color(t.border).text_size(9.5)
+                  .text_color(cfg.format === "toml" ? t.accent : t.dim).child(cfg.format === "toml" ? "TOML" : "IDEA")))
               .child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(cfg.commandPreview || cfg.kind)))
             .child(h_flex().gap(2).flex_none().items_center()
-              .child(this.iconBtn(t, `cfg-play-${i}`, "play", `Run ${cfg.name}`, (_e, cx) => this.startConfig(cfg, "run", cx)))
+              .child(this.iconBtn(t, `cfg-play-${i}`, "play", `Run ${cfg.name}`, (_e, cx) => this.startConfig(cfg, "run", cx), t.ansi2))
               .when(cfg.kind === "gradle" || cfg.kind === "jvm", el => el.child(
-                this.iconBtn(t, `cfg-prof-${i}`, "flame", `Run & Profile ${cfg.name} (JFR)`, (_e, cx) => this.startConfig(cfg, "profile", cx))
+                this.iconBtn(t, `cfg-prof-${i}`, "flame", `Run & Profile ${cfg.name} (JFR)`, (_e, cx) => this.startConfig(cfg, "profile", cx), t.accent)
               )));
         }))
-        .when(this.runs.length > 0, el => el.child(h_flex().w_full().flex_none().justify_between().items_center().px(2).pt(6)
+        .when(this.runs.length > 0, el => el.child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pt(8).pb(2)
           .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`EXECUTIONS (${this.runs.length})`))))
         .children(this.runs.slice(0, 12).map((r, i) => {
           const sel = this.inspectTab === "logs" && this.selectedRunId === r.runId;
           const live = r.state === "live";
           const dotColor = live ? t.ansi2 : (r.exitCode === 0 ? t.muted : t.ansi1);
-          return h_flex().id(`run-row-${i}`).w_full().flex_none().px(8).py(5).gap(7).items_center().rounded(7).cursor_pointer()
+          return h_flex().id(`run-row-${i}`).w_full().flex_none().px(8).py(6).gap(7).items_center().rounded(8).cursor_pointer()
             .when(sel, el => el.bg(t.selected))
             .when(!sel, el => el.hover(s => s.bg(t.hover)))
             .on_mouse_down("left", stop)
@@ -374,13 +455,13 @@ export default class StudioRunner extends View {
                 .when(Boolean(r.startedAtMs), el2 => el2.child(fmtAgo(r.startedAtMs)))))
             .child(h_flex().gap(2).flex_none().items_center()
               .when(live && Boolean(r.terminal), el2 => el2.child(
-                this.iconBtn(t, `run-stop-${i}`, "stop", "Interrupt (Ctrl+C)", (_e, cx) => this.stopRun(r, false, cx), true)
+                this.iconBtn(t, `run-stop-${i}`, "stop", "Interrupt (Ctrl+C)", (_e, cx) => this.stopRun(r, false, cx), t.ansi1)
               ))
               .when(live && Boolean(r.jvmPid), el2 => el2.child(
                 this.iconBtn(t, `run-prof-${i}`, "flame", `Open in Profiler (PID ${r.jvmPid})`, () => {
                   setShared("studio.profile.targetPid", r.jvmPid);
                   run("studio-tabs.open-profile");
-                })
+                }, t.accent)
               )));
         })));
   }
@@ -388,43 +469,46 @@ export default class StudioRunner extends View {
   renderConfigDetails(t, cfg, cx) {
     if (!cfg) {
       return v_flex().flex_1().h_full().items_center().justify_center().text_size(12).text_color(t.dim)
-        .child("Select a run configuration on the left or add studio-run.toml to the repo.");
+        .child("Select a configuration or execution on the left.");
     }
     const envEntries = Object.entries(cfg.env ?? {});
     return v_flex().flex_1().h_full().min_w(0)
-      .child(h_flex().w_full().h(34).px(12).gap(8).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
-        .child(h_flex().gap(6).items_center().min_w(0)
-          .child(this.pill(t, "tab-cfg", "Config", true, () => {}))
-          .when(Boolean(this.currentRun()), el => el.child(this.pill(t, "tab-logs", "Logs", false, (_e, cx) => {
-            this.inspectTab = "logs";
-            this.fetchLogs(this.currentRun().runId, cx);
-            cx.notify();
-          })))
-          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(cfg.sourcePath || "")))
-        .child(h_flex().gap(6).flex_none().items_center()
-          .child(this.pill(t, "btn-run-primary", "▶ Run", true, (_e, cx) => this.startConfig(cfg, "run", cx), "Run configuration", t.ansi2))
-          .when(cfg.kind === "gradle" || cfg.kind === "jvm", el => el.child(
-            this.pill(t, "btn-run-profile", "Profile (JFR)", false, (_e, cx) => this.startConfig(cfg, "profile", cx), "Launch with JFR startup recording", t.accent)
-          ))))
       .child(v_flex().id("runner-cfg-scroll").flex_1().min_h(0).p(12).gap(10).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
-        .child(v_flex().w_full().flex_none().p(10).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(11).font_medium().text_color(t.dim).child("COMMAND"))
+        .child(h_flex().w_full().min_h(26).gap(8).flex_none().items_center().justify_between()
+          .child(h_flex().gap(8).items_center().min_w(0)
+            .when(Boolean(this.currentRun()), el => el.child(this.segGroup(t, [
+              this.segBtn(t, "tab-cfg", "Config", true, () => {}),
+              this.segBtn(t, "tab-logs", "Logs", false, (_e, cx) => {
+                this.inspectTab = "logs";
+                this.fetchLogs(this.currentRun().runId, cx);
+                cx.notify();
+              }),
+            ])))
+            .child(div().text_size(12.5).font_medium().text_color(t.foreground).truncate().child(cfg.name))
+            .when(Boolean(cfg.sourcePath), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(cfg.sourcePath))))
+          .child(h_flex().gap(6).flex_none().items_center()
+            .child(this.actionBtn(t, "btn-run-primary", "▶ Run", t.ansi2, (_e, cx) => this.startConfig(cfg, "run", cx), "Run configuration"))
+            .when(cfg.kind === "gradle" || cfg.kind === "jvm", el => el.child(
+              this.actionBtn(t, "btn-run-profile", "Profile (JFR)", t.accent, (_e, cx) => this.startConfig(cfg, "profile", cx), "Launch with JFR startup recording")
+            ))))
+        .child(v_flex().w_full().flex_none().p(11).gap(6).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("COMMAND"))
           .child(div().w_full().text_size(12).text_color(t.foreground).child(cfg.commandPreview || "(empty)"))
-          .child(h_flex().gap(12).pt(2).text_size(11).text_color(t.dim)
+          .child(h_flex().gap(14).pt(2).text_size(11).text_color(t.dim)
             .child(`Type: ${cfg.kind}`)
             .when(Boolean(cfg.cwd), el => el.child(`CWD: ${cfg.cwd}`))
             .when(Boolean(cfg.jdk), el => el.child(`Config JDK: ${cfg.jdk}`))))
-        .when(Boolean(cfg.mainClass) || Boolean(cfg.module), el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(11).font_medium().text_color(t.dim).child("JVM TARGET"))
+        .when(Boolean(cfg.mainClass) || Boolean(cfg.module), el => el.child(v_flex().w_full().flex_none().p(11).gap(4).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("JVM TARGET"))
           .when(Boolean(cfg.mainClass), el2 => el2.child(div().text_size(11.5).text_color(t.foreground).child(`Main: ${cfg.mainClass}`)))
           .when(Boolean(cfg.module), el2 => el2.child(div().text_size(11.5).text_color(t.muted).child(`Module: ${cfg.module}`)))))
-        .when((cfg.envFiles?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(11).font_medium().text_color(t.dim).child("ENV FILES"))
+        .when((cfg.envFiles?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(11).gap(4).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("ENV FILES"))
           .children((cfg.envFiles ?? []).map(f => div().text_size(11.5).text_color(t.muted).child(f)))))
-        .when(envEntries.length > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(5).rounded(8).bg(t.raised).border(1).border_color(t.border)
+        .when(envEntries.length > 0, el => el.child(v_flex().w_full().flex_none().p(11).gap(5).rounded(9).bg(t.chrome).border(1).border_color(t.border)
           .child(h_flex().w_full().justify_between().items_center()
-            .child(div().text_size(11).font_medium().text_color(t.dim).child(`ENVIRONMENT (${envEntries.length})`))
-            .child(this.pill(t, "toggle-secrets", this.showSecrets ? "Hide secrets" : "Show values", false, (_e, cx) => {
+            .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`ENVIRONMENT (${envEntries.length})`))
+            .child(this.segBtn(t, "toggle-secrets", this.showSecrets ? "Hide secrets" : "Show values", false, (_e, cx) => {
               this.showSecrets = !this.showSecrets;
               cx.notify();
             })))
@@ -439,29 +523,34 @@ export default class StudioRunner extends View {
     const lines = (this.logText || "(waiting for terminal output…)").split("\n").slice(-100);
     const cfgMatch = this.configs.find(c => c.id === r.configId || c.name === r.configName);
     return v_flex().flex_1().h_full().min_w(0)
-      .child(h_flex().w_full().h(34).px(12).gap(6).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
-        .child(h_flex().gap(6).items_center().min_w(0)
-          .when(Boolean(this.currentConfig()), el => el.child(this.pill(t, "tab-cfg2", "Config", false, (_e, cx) => {
-            this.inspectTab = "config";
-            cx.notify();
-          })))
-          .child(this.pill(t, "tab-logs2", "Logs", true, () => {}))
-          .child(div().truncate().text_size(11.5).text_color(t.foreground).child(r.configName || r.runId))
-          .when(Boolean(r.terminal), el => el.child(div().text_size(10.5).text_color(t.dim).child(r.terminal))))
-        .child(h_flex().gap(4).flex_none().items_center()
-          .when(Boolean(r.terminal), el => el.child(this.pill(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" }))))
-          .when(Boolean(r.terminal), el => el.child(this.pill(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" }))))
-          .when(Boolean(r.terminal), el => el.child(this.pill(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal }))))
-          .when(live && Boolean(r.jvmPid), el => el.child(this.pill(t, "log-prof", `Profile ${r.jvmPid}`, false, () => {
-            setShared("studio.profile.targetPid", r.jvmPid);
-            run("studio-tabs.open-profile");
-          }, null, t.accent)))
-          .when(Boolean(cfgMatch), el => el.child(this.pill(t, "log-rerun", "Rerun", false, (_e, cx) => this.startConfig(cfgMatch, r.mode || "run", cx), null, t.ansi2)))
-          .when(live, el => el.child(this.pill(t, "log-stop", "Stop", false, (_e, cx) => this.stopRun(r, false, cx), null, t.ansi1)))))
-      .child(v_flex().id("runner-logs-scroll").flex_1().min_h(0).p(10).gap(1).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
-        .children(lines.map((ln, idx) => div().id(`log-ln-${idx}`).w_full().flex_none().text_size(11.5).line_height("16px")
-          .text_color(/error|exception|failed/i.test(ln) ? t.ansi1 : (/warn/i.test(ln) ? t.ansi3 : t.foreground))
-          .child(ln || " "))));
+      .child(v_flex().id("runner-logs-scroll").flex_1().min_h(0).p(12).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
+        .child(h_flex().w_full().min_h(26).gap(6).flex_none().items_center().justify_between()
+          .child(h_flex().gap(8).items_center().min_w(0)
+            .when(Boolean(this.currentConfig()), el => el.child(this.segGroup(t, [
+              this.segBtn(t, "tab-cfg2", "Config", false, (_e, cx) => {
+                this.inspectTab = "config";
+                cx.notify();
+              }),
+              this.segBtn(t, "tab-logs2", "Logs", true, () => {}),
+            ])))
+            .child(div().truncate().text_size(12).font_medium().text_color(t.foreground).child(r.configName || r.runId))
+            .when(Boolean(r.terminal), el => el.child(div().text_size(10.5).text_color(t.dim).child(r.terminal))))
+          .child(h_flex().gap(4).flex_none().items_center()
+            .when(Boolean(r.terminal), el => el.child(this.segGroup(t, [
+              this.segBtn(t, "log-split", "Split ↓", false, () => run("terminal.keep", { terminal: r.terminal, place: "down" })),
+              this.segBtn(t, "log-tab", "Tab", false, () => run("terminal.keep", { terminal: r.terminal, place: "tab" })),
+              this.segBtn(t, "log-peek", "Peek", false, () => run("terminal.peek", { terminal: r.terminal })),
+            ])))
+            .when(live && Boolean(r.jvmPid), el => el.child(this.actionBtn(t, "log-prof", `Profile ${r.jvmPid}`, t.accent, () => {
+              setShared("studio.profile.targetPid", r.jvmPid);
+              run("studio-tabs.open-profile");
+            })))
+            .when(Boolean(cfgMatch), el => el.child(this.actionBtn(t, "log-rerun", "Rerun", t.ansi2, (_e, cx) => this.startConfig(cfgMatch, r.mode || "run", cx))))
+            .when(live, el => el.child(this.actionBtn(t, "log-stop", "Stop", t.ansi1, (_e, cx) => this.stopRun(r, false, cx))))))
+        .child(v_flex().w_full().flex_none().p(10).gap(1).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+          .children(lines.map((ln, idx) => div().id(`log-ln-${idx}`).w_full().flex_none().text_size(11.5).line_height("16px")
+            .text_color(/error|exception|failed/i.test(ln) ? t.ansi1 : (/warn/i.test(ln) ? t.ansi3 : t.foreground))
+            .child(ln || " ")))));
   }
 
   render(cx) {
@@ -474,14 +563,16 @@ export default class StudioRunner extends View {
     const bare = props()?.bare === true;
     const cfg = this.currentConfig();
     const activeRun = this.currentRun();
+    const isEmpty = !this.busy && !this.error && this.configs.length === 0 && this.runs.length === 0;
 
     return v_flex().id("studio-runner-root").size_full().min_h(0).bg(t.background)
       .when(!bare, el => el.rounded(10).border_1().border_color(t.border))
       .child(this.renderHeader(t, cx))
       .when(Boolean(this.error), el => el.child(div().w_full().flex_none().px(12).py(6).bg(t.ansi1 + "20").border_b(1).border_color(t.ansi1 + "55")
         .text_size(11.5).text_color(t.ansi1).child(this.error)))
-      .child(h_flex().flex_1().min_h(0).w_full()
+      .when(isEmpty, el => el.child(this.renderEmptyState(t, cx)))
+      .when(!isEmpty, el => el.child(h_flex().flex_1().min_h(0).w_full()
         .child(this.renderLeftPane(t, cx))
-        .child(this.inspectTab === "logs" && activeRun ? this.renderRunLogs(t, activeRun, cx) : this.renderConfigDetails(t, cfg, cx)));
+        .child(this.inspectTab === "logs" && activeRun ? this.renderRunLogs(t, activeRun, cx) : this.renderConfigDetails(t, cfg, cx))));
   }
 }

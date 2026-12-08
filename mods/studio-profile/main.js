@@ -30,9 +30,9 @@ const fmtMb = bytes => `${(Number(bytes || 0) / (1024 * 1024)).toFixed(2)} MB`;
 
 const shortJvmName = jvm => {
   if (!jvm) return "";
-  if (jvm.configName) return `${jvm.configName} (${jvm.pid})`;
+  if (jvm.configName) return `${jvm.configName} · ${jvm.pid}`;
   const cls = String(jvm.main || "").split(" ")[0].split(".").pop() || `pid ${jvm.pid}`;
-  return `${cls} (${jvm.pid})`;
+  return `${cls} · ${jvm.pid}`;
 };
 
 export default class StudioProfile extends View {
@@ -51,7 +51,7 @@ export default class StudioProfile extends View {
     this.diffResult = null;
     this.detailTab = "overview"; // "overview" | "hot" | "alloc" | "locks" | "diff"
     this.eventKind = "cpu"; // "cpu" | "alloc" | "lock"
-    this.durationSec = 10; // 10 | 30 | 0 (0 = manual start/stop)
+    this.durationSec = 10; // 10 | 30 | 0 (manual start/stop)
     this.activeRec = null; // { id, pid }
     this.recordingBusy = false;
     this.busy = false;
@@ -127,7 +127,7 @@ export default class StudioProfile extends View {
 
         const rec = this.snapshots.find(s => s.status === "recording" && s.recordingName);
         this.activeRec = rec ? { id: rec.id, pid: rec.pid } : null;
-        setShared("studio.profile.recording", Boolean(this.activeRec || this.busy));
+        setShared("studio.profile.recording", Boolean(this.activeRec || this.recordingBusy));
 
         if (!this.selectedSnapId || !this.snapshots.some(s => s.id === this.selectedSnapId)) {
           this.selectedSnapId = this.snapshots[0]?.id ?? null;
@@ -151,7 +151,6 @@ export default class StudioProfile extends View {
         if (!silent) this.error = String(e?.message ?? e);
       } finally {
         this.busy = false;
-        this.recordingBusy = false;
         setShared("studio.profile.recording", Boolean(this.activeRec));
         cx.notify();
       }
@@ -237,6 +236,7 @@ export default class StudioProfile extends View {
     if (!this.activeRec?.id || this.closed) return;
     const snapId = this.activeRec.id;
     this.busy = true;
+    this.recordingBusy = true;
     cx.notify();
     cx.spawn(async cx => {
       try {
@@ -333,21 +333,36 @@ export default class StudioProfile extends View {
     });
   }
 
-  pill(t, id, label, active, onClick, tip = null, accent = null) {
-    const col = accent ?? t.accent;
-    return h_flex().id(id).h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
-      .text_size(11).when(active, el => el.bg(col + "28").text_color(col).font_medium())
-      .when(!active, el => el.bg(t.raised).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)))
-      .when(Boolean(tip), el => el.tooltip(tip))
-      .on_mouse_down("left", stop)
-      .on_click(onClick)
+  segGroup(t, children) {
+    return h_flex().h(24).p(2).gap(2).flex_none().items_center().rounded(7).bg(t.raised).border(1).border_color(t.border)
+      .children(children);
+  }
+
+  segBtn(t, id, label, active, onClick, tip = null, accent = null) {
+    return h_flex().id(id).h(19).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+      .text_size(11).on_mouse_down("left", stop).on_click(onClick)
+      .when(active && !accent, e => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(active && Boolean(accent), e => e.bg(accent + "28").text_color(accent).font_medium())
+      .when(!active, e => e.text_color(t.dim).hover(s => s.text_color(t.foreground)))
+      .when(Boolean(tip), e => e.tooltip(tip))
       .child(label);
   }
 
-  iconBtn(t, id, iconName, tooltip, onClick, danger = false) {
-    return div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
-      .text_color(danger ? t.ansi1 : t.muted)
-      .hover(s => s.bg(danger ? t.ansi1 + "22" : t.hover).text_color(danger ? t.ansi1 : t.foreground))
+  actionBtn(t, id, label, tint, onClick, enabled = true, tip = null) {
+    return h_flex().id(id).h(24).px(9).gap(5).flex_none().items_center().rounded(6)
+      .when(enabled, e => e.cursor_pointer().bg(tint + "20").border(1).border_color(tint + "55").text_color(tint)
+        .hover(s => s.bg(tint + "30").border_color(tint + "88")).on_mouse_down("left", stop).on_click(onClick))
+      .when(!enabled, e => e.bg(t.raised).border(1).border_color(t.border).text_color(t.dim).opacity(0.65))
+      .text_size(11).font_medium()
+      .when(Boolean(tip), e => e.tooltip(tip))
+      .child(label);
+  }
+
+  iconBtn(t, id, iconName, tooltip, onClick, hoverTint = null) {
+    const tint = hoverTint ?? t.foreground;
+    return div().id(id).size(24).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+      .text_color(t.muted)
+      .hover(s => s.bg(hoverTint ? hoverTint + "22" : t.hover).text_color(tint))
       .tooltip(tooltip)
       .on_mouse_down("left", stop)
       .on_click(onClick)
@@ -358,192 +373,241 @@ export default class StudioProfile extends View {
     const engineLabel = this.engines.asprof ? "asprof + JFR" : (this.engines.jfr ? "JFR" : "No JDK");
     const appJvms = this.jvms.filter(j => !j.isDaemon);
     const shownJvms = (appJvms.length > 0 ? appJvms : this.jvms).slice(0, 3);
+    const canRec = Boolean(this.selectedPid) && !this.busy;
 
-    return h_flex().w_full().h(36).px(10).gap(6).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
-      .child(h_flex().gap(6).items_center().min_w(0)
-        .child(icon("flame", 14).text_color(t.accent))
-        .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("Profiler"))
-        .child(div().px(5).py(1).rounded(5).bg(t.raised).text_size(10).text_color(t.dim).child(engineLabel))
-        .children(shownJvms.map(j => this.pill(t, `prof-jvm-${j.pid}`, shortJvmName(j), this.selectedPid === j.pid, (_e, cx) => {
-          this.selectedPid = j.pid;
-          this.refreshAll(cx);
-        }, j.main, t.ansi4))))
-      .child(h_flex().gap(5).items_center().flex_none()
-        .child(h_flex().gap(2)
-          .child(this.pill(t, "ev-cpu", "CPU", this.eventKind === "cpu", (_e, cx) => { this.eventKind = "cpu"; cx.notify(); }))
-          .child(this.pill(t, "ev-alloc", "Alloc", this.eventKind === "alloc", (_e, cx) => { this.eventKind = "alloc"; cx.notify(); }))
-          .child(this.pill(t, "ev-lock", "Lock", this.eventKind === "lock", (_e, cx) => { this.eventKind = "lock"; cx.notify(); })))
-        .child(h_flex().gap(2)
-          .child(this.pill(t, "dur-10", "10s", this.durationSec === 10, (_e, cx) => { this.durationSec = 10; cx.notify(); }))
-          .child(this.pill(t, "dur-30", "30s", this.durationSec === 30, (_e, cx) => { this.durationSec = 30; cx.notify(); }))
-          .child(this.pill(t, "dur-0", "Manual", this.durationSec === 0, (_e, cx) => { this.durationSec = 0; cx.notify(); })))
+    return h_flex().w_full().h(36).px(12).gap(8).flex_none().items_center().justify_between()
+      .bg(t.chrome).border_b(1).border_color(t.border)
+      .child(h_flex().gap(8).items_center().min_w(0)
+        .child(this.segGroup(t, [
+          this.segBtn(t, "sw-runner", "Runner", false, () => run("studio-tabs.open-runner"), "Switch to Runner"),
+          this.segBtn(t, "sw-profiler", "Profiler", true, () => {}, "JVM Profiler"),
+        ]))
+        .child(div().h(20).px(7).flex().items_center().rounded(6).bg(t.raised).border(1).border_color(t.border)
+          .text_size(10.5).text_color(t.muted).child(engineLabel))
+        .when(shownJvms.length > 0, el => el.child(h_flex().gap(4).items_center()
+          .children(shownJvms.map(j => this.segBtn(t, `prof-jvm-${j.pid}`, shortJvmName(j), this.selectedPid === j.pid, (_e, cx) => {
+            this.selectedPid = j.pid;
+            this.refreshAll(cx);
+          }, j.main, t.ansi4))))))
+      .child(h_flex().gap(6).items_center().flex_none()
+        .child(this.segGroup(t, [
+          this.segBtn(t, "ev-cpu", "CPU", this.eventKind === "cpu", (_e, cx) => { this.eventKind = "cpu"; cx.notify(); }),
+          this.segBtn(t, "ev-alloc", "Alloc", this.eventKind === "alloc", (_e, cx) => { this.eventKind = "alloc"; cx.notify(); }),
+          this.segBtn(t, "ev-lock", "Lock", this.eventKind === "lock", (_e, cx) => { this.eventKind = "lock"; cx.notify(); }),
+        ]))
+        .child(this.segGroup(t, [
+          this.segBtn(t, "dur-10", "10s", this.durationSec === 10, (_e, cx) => { this.durationSec = 10; cx.notify(); }),
+          this.segBtn(t, "dur-30", "30s", this.durationSec === 30, (_e, cx) => { this.durationSec = 30; cx.notify(); }),
+          this.segBtn(t, "dur-0", "∞", this.durationSec === 0, (_e, cx) => { this.durationSec = 0; cx.notify(); }, "Manual Start/Stop recording"),
+        ]))
         .when(!this.activeRec, el => el.child(
-          this.pill(t, "prof-rec", this.recordingBusy ? "Recording…" : "● Record", Boolean(this.selectedPid) && !this.busy, (_e, cx) => this.recordSnapshot(cx), "Record JFR profile", t.ansi1)
+          this.actionBtn(t, "prof-rec", this.recordingBusy ? "Recording…" : "● Record", t.ansi1, (_e, cx) => this.recordSnapshot(cx), canRec, this.selectedPid ? "Record JFR profile" : "Select a live JVM first")
         ))
         .when(Boolean(this.activeRec), el => el.child(
-          this.pill(t, "prof-stop", "■ Stop", true, (_e, cx) => this.stopRecording(cx), "Stop and save snapshot", t.ansi1)
+          this.actionBtn(t, "prof-stop", "■ Stop", t.ansi1, (_e, cx) => this.stopRecording(cx), true, "Stop and save snapshot")
         ))
-        .child(this.iconBtn(t, "prof-threads", "threads", "Capture Thread Dump", (_e, cx) => this.captureInstant("thread-dump", cx)))
-        .child(this.iconBtn(t, "prof-heap", "heap", "Capture Heap Histogram", (_e, cx) => this.captureInstant("heap-histogram", cx)))
-        .child(this.iconBtn(t, "prof-refresh", "refresh", "Refresh JVMs and snapshots", (_e, cx) => this.refreshAll(cx)))
-        .child(this.iconBtn(t, "prof-close", "close", "Hide bottom panel", () => run("studio-tabs.close-bottom"))));
+        .child(h_flex().gap(2).items_center()
+          .child(this.iconBtn(t, "prof-threads", "threads", "Capture Thread Dump", (_e, cx) => this.captureInstant("thread-dump", cx), t.ansi4))
+          .child(this.iconBtn(t, "prof-heap", "heap", "Capture Heap Histogram", (_e, cx) => this.captureInstant("heap-histogram", cx), t.accent))
+          .child(this.iconBtn(t, "prof-refresh", "refresh", "Refresh JVMs and snapshots", (_e, cx) => this.refreshAll(cx)))
+          .child(this.iconBtn(t, "prof-close", "close", "Hide bottom panel", () => run("studio-tabs.close-bottom")))));
   }
 
   renderLeftPane(t, cx) {
     const m = this.metrics;
     const deadlocks = m?.threads?.deadlockCount ?? 0;
-    return v_flex().w(280).h_full().flex_none().border_r(1).border_color(t.border)
+    const kpiBox = (lbl, val, col) => v_flex().flex_1().min_w(0).gap(1)
+      .child(div().text_size(9.5).text_color(t.dim).child(lbl))
+      .child(div().text_size(12).font_medium().text_color(col ?? t.foreground).child(val));
+
+    return v_flex().w(276).h_full().flex_none().bg(t.chrome).border_r(1).border_color(t.border)
       .child(v_flex().id("prof-left-scroll").flex_1().min_h(0).p(8).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.leftScroll)
-        .child(v_flex().w_full().flex_none().p(8).gap(4).rounded(8).bg(t.raised).border(1).border_color(deadlocks > 0 ? t.ansi1 : t.border)
+        .child(v_flex().w_full().flex_none().p(10).gap(6).rounded(9).bg(t.background).border(1).border_color(deadlocks > 0 ? t.ansi1 : t.border)
           .child(h_flex().w_full().justify_between().items_center()
             .child(div().text_size(10.5).font_medium().text_color(t.dim).child(this.selectedPid ? `LIVE JVM · PID ${this.selectedPid}` : "NO LIVE JVM"))
             .when(Boolean(m?.uptimeSec), el => el.child(div().text_size(10.5).text_color(t.dim).child(`up ${Math.round(m.uptimeSec)}s`))))
-          .when(Boolean(m?.ps?.state === "alive"), el => el.child(h_flex().gap(10).text_size(11.5).text_color(t.foreground)
-            .child(`CPU ${m.ps.cpuPct ?? 0}%`)
-            .child(`RSS ${m.ps.rssMb ?? 0}M`)
-            .child(`Threads ${m.threads?.total ?? 0}`)))
+          .when(m?.ps?.state === "alive", el => el.child(h_flex().w_full().gap(8).pt(1)
+            .child(kpiBox("CPU", `${m.ps.cpuPct ?? 0}%`, (m.ps.cpuPct ?? 0) >= 80 ? t.ansi1 : t.ansi2))
+            .child(kpiBox("RSS", `${m.ps.rssMb ?? 0}M`, t.foreground))
+            .child(kpiBox("THREADS", `${m.threads?.total ?? 0}`, t.ansi4))))
           .when(deadlocks > 0, el => el.child(div().text_size(11).font_medium().text_color(t.ansi1).child(`⚠ ${deadlocks} Java deadlock(s) detected`)))
           .when(Boolean(m?.heapSummary), el => el.child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(m.heapSummary)))
-          .when(!m && !this.selectedPid, el => el.child(div().text_size(11).text_color(t.dim).child("Start a JVM or select a snapshot below."))))
-        .child(h_flex().w_full().flex_none().justify_between().items_center().px(2)
+          .when(!m && !this.selectedPid, el => el.child(div().text_size(11).text_color(t.dim).child("Launch a JVM in Runner to inspect live metrics."))))
+        .child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pt(2)
           .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`SNAPSHOTS (${this.snapshots.length})`))
-          .when(Boolean(this.baselineSnapId), el => el.child(this.pill(t, "clear-base", `Base: ${this.baselineSnapId.slice(0, 8)} ✕`, true, (_e, cx) => {
+          .when(Boolean(this.baselineSnapId), el => el.child(this.segBtn(t, "clear-base", `Base: ${this.baselineSnapId.slice(0, 8)} ✕`, true, (_e, cx) => {
             this.baselineSnapId = null;
             this.diffResult = null;
             cx.notify();
           }))))
+        .when(this.snapshots.length === 0, el => el.child(div().flex_none().p(8).rounded(8).bg(t.background).border(1).border_color(t.border)
+          .text_size(11).text_color(t.dim).child("No saved snapshots yet.")))
         .children(this.snapshots.map((s, i) => {
           const sel = this.selectedSnapId === s.id;
           const isBase = this.baselineSnapId === s.id;
           const kindTag = s.kind === "threads" ? "TD" : (s.kind === "heap" ? "HEAP" : (s.event || "JFR").toUpperCase());
-          return h_flex().id(`snap-row-${i}`).w_full().flex_none().px(8).py(6).gap(6).items_center().rounded(7).cursor_pointer()
+          const tagTint = s.status === "recording" ? t.ansi1 : (s.kind === "threads" ? t.ansi4 : (s.kind === "heap" ? t.ansi3 : t.accent));
+          return h_flex().id(`snap-row-${i}`).w_full().flex_none().px(8).py(6).gap(6).items_center().rounded(8).cursor_pointer()
             .when(sel, el => el.bg(t.selected))
             .when(!sel, el => el.hover(st => st.bg(t.hover)))
             .on_mouse_down("left", stop)
             .on_click((_e, cx) => this.selectSnapshot(s.id, cx))
-            .child(div().px(4).py(1).rounded(4).bg(t.raised).text_size(9.5).font_medium()
-              .text_color(s.status === "recording" ? t.ansi1 : t.accent).child(kindTag))
+            .child(div().px(5).py(1).rounded(5).bg(tagTint + "1E").text_size(9.5).font_medium().text_color(tagTint).child(kindTag))
             .child(v_flex().flex_1().min_w(0).gap(1)
               .child(div().w_full().truncate().text_size(11.5).text_color(t.foreground).child(s.configName || s.label || s.id))
               .child(div().w_full().truncate().text_size(10.5).text_color(t.dim)
                 .child(`${fmtTime(s.createdAtMs)}${s.totalSamples !== undefined ? ` · ${s.totalSamples} smp` : ""}${s.threadCount !== undefined ? ` · ${s.threadCount} thr` : ""}`)))
             .child(h_flex().gap(2).flex_none().items_center()
-              .child(this.pill(t, `snap-base-${i}`, "A", isBase, (_e, cx) => {
+              .child(this.segBtn(t, `snap-base-${i}`, "A", isBase, (_e, cx) => {
                 this.baselineSnapId = isBase ? null : s.id;
                 if (this.baselineSnapId && this.selectedSnapId && this.baselineSnapId !== this.selectedSnapId) {
                   this.loadDiff(this.baselineSnapId, this.selectedSnapId, cx);
                   this.detailTab = "diff";
                 }
                 cx.notify();
-              }, "Set as Diff Baseline A"))
-              .child(this.iconBtn(t, `snap-del-${i}`, "trash", "Delete snapshot", (_e, cx) => this.deleteSnapshot(s.id, cx), true)));
+              }, "Set as Diff Baseline A", t.accent))
+              .child(this.iconBtn(t, `snap-del-${i}`, "trash", "Delete snapshot", (_e, cx) => this.deleteSnapshot(s.id, cx), t.ansi1)));
         })));
   }
 
-  renderRowsTable(t, rows, columns, emptyText) {
+  renderRowsTable(t, rows, columns, emptyText, pctFn = null, barTint = null) {
     if (!rows || rows.length === 0) {
-      return div().flex_none().p(10).rounded(7).bg(t.raised).text_size(11.5).text_color(t.dim).child(emptyText);
+      return div().flex_none().p(12).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+        .text_size(11.5).text_color(t.dim).child(emptyText);
     }
-    return v_flex().w_full().flex_none().rounded(8).bg(t.raised).border(1).border_color(t.border).p(6).gap(3)
-      .children(rows.slice(0, 18).map((row, idx) => h_flex().id(`tbl-${idx}`).w_full().flex_none().py(2).px(4).gap(8).items_center()
-        .children(columns.map(col => div()
-          .when(Boolean(col.w), el => el.w(col.w).flex_none())
-          .when(!col.w, el => el.flex_1().min_w(0))
-          .truncate().text_size(11.5)
-          .text_color(col.color ? col.color(row, t) : t.foreground)
-          .child(String(col.get(row) ?? ""))))));
+    return v_flex().w_full().flex_none().rounded(9).bg(t.chrome).border(1).border_color(t.border).p(8).gap(4)
+      .children(rows.slice(0, 18).map((row, idx) => {
+        const pct = pctFn ? Math.max(0, Math.min(100, Number(pctFn(row) || 0))) : null;
+        return v_flex().id(`tbl-${idx}`).w_full().flex_none().gap(3).py(2).px(4)
+          .child(h_flex().w_full().gap(8).items_center()
+            .children(columns.map(col => div()
+              .when(Boolean(col.w), el => el.w(col.w).flex_none())
+              .when(!col.w, el => el.flex_1().min_w(0))
+              .truncate().text_size(11.5)
+              .text_color(col.color ? col.color(row, t) : t.foreground)
+              .child(String(col.get(row) ?? "")))))
+          .when(pct !== null, el => el.child(div().w_full().h(3).rounded(2).bg(t.raised)
+            .child(div().h_full().rounded(2).w(`${Math.max(2, pct)}%`).bg(barTint ? barTint(row, t) : t.accent))));
+      }));
+  }
+
+  renderEmptySnapState(t, cx) {
+    return v_flex().flex_1().w_full().min_h(0).items_center().justify_center().p(16)
+      .child(v_flex().w_full().max_w(450).p(16).gap(10).rounded(10).bg(t.chrome).border(1).border_color(t.border)
+        .child(h_flex().gap(10).items_center()
+          .child(div().size(32).flex().items_center().justify_center().rounded(8).bg(t.raised).border(1).border_color(t.border)
+            .text_color(t.accent).child(icon("flame", 15)))
+          .child(v_flex().gap(2).min_w(0).flex_1()
+            .child(div().text_size(13).font_medium().text_color(t.foreground).child(this.selectedPid ? `Ready to profile PID ${this.selectedPid}` : "No JVM process attached"))
+            .child(div().text_size(11.5).text_color(t.dim).child(this.selectedPid
+              ? "Record a JFR CPU/Alloc/Lock snapshot, capture thread dumps, or open a Runner configuration with JFR."
+              : "Start a Gradle or JVM configuration in Runner (or any local Java process) and click Refresh."))))
+        .when(Boolean(this.selectedPid), el => el.child(h_flex().gap(6).pt(2)
+          .child(this.actionBtn(t, "empty-rec", "● Record 10s", t.ansi1, (_e, cx) => this.recordSnapshot(cx)))
+          .child(this.actionBtn(t, "empty-td", "Thread Dump", t.ansi4, (_e, cx) => this.captureInstant("thread-dump", cx)))
+          .child(this.actionBtn(t, "empty-heap", "Heap Histogram", t.accent, (_e, cx) => this.captureInstant("heap-histogram", cx))))));
   }
 
   renderDetails(t, cx) {
     const snap = this.snapshots.find(s => s.id === this.selectedSnapId) ?? null;
     const sum = this.selectedSummary ?? {};
-    const tabBtn = (id, label) => this.pill(t, `ptab-${id}`, label, this.detailTab === id, (_e, cx) => {
-      this.detailTab = id;
-      if (id === "diff" && this.baselineSnapId && this.selectedSnapId) this.loadDiff(this.baselineSnapId, this.selectedSnapId, cx);
-      cx.notify();
-    });
+    const tabBtn = (id, label) => {
+      const on = this.detailTab === id;
+      return h_flex().id(`ptab-${id}`).h(30).px(2).flex_none().items_center().cursor_pointer()
+        .text_size(11.5).on_mouse_down("left", stop).on_click((_e, cx) => {
+          this.detailTab = id;
+          if (id === "diff" && this.baselineSnapId && this.selectedSnapId) this.loadDiff(this.baselineSnapId, this.selectedSnapId, cx);
+          cx.notify();
+        })
+        .when(on, e => e.border_b(2).border_color(t.accent).text_color(t.foreground).font_medium())
+        .when(!on, e => e.text_color(t.dim).hover(s => s.text_color(t.foreground)))
+        .child(label);
+    };
 
-    let bodyEl;
-    if (!snap) {
-      bodyEl = div().flex_none().p(12).text_size(12).text_color(t.dim)
-        .child("Select a JVM above and click Record, Thread Dump, or Heap Histogram.");
-    } else if (this.detailTab === "hot") {
-      bodyEl = this.renderRowsTable(t, sum.cpu?.topSelf, [
-        { w: 60, get: r => `${r.pct}%`, color: (r, th) => (r.pct >= 20 ? th.ansi1 : th.ansi3) },
-        { w: 68, get: r => `${r.samples} smp`, color: (_r, th) => th.dim },
-        { get: r => r.method },
-      ], "No CPU execution samples recorded in this snapshot.");
-    } else if (this.detailTab === "alloc") {
-      const rows = (sum.alloc?.topClasses?.length ?? 0) > 0 ? sum.alloc.topClasses : sum.heap?.topClasses;
-      bodyEl = this.renderRowsTable(t, rows, [
-        { w: 74, get: r => r.mb !== undefined ? `${r.mb} MB` : fmtMb(r.bytes), color: (_r, th) => th.accent },
-        { w: 72, get: r => r.pct !== undefined ? `${r.pct}%` : `${r.instances}x`, color: (_r, th) => th.dim },
-        { get: r => r.className },
-      ], "No allocation or heap histogram entries in this snapshot.");
-    } else if (this.detailTab === "locks") {
-      if ((sum.locks?.topContended?.length ?? 0) > 0) {
-        bodyEl = this.renderRowsTable(t, sum.locks.topContended, [
-          { w: 78, get: r => `${r.waitMs} ms`, color: (_r, th) => th.ansi1 },
-          { w: 56, get: r => `${r.count}x`, color: (_r, th) => th.dim },
-          { get: r => r.monitor },
-        ], "No lock contention.");
-      } else {
-        bodyEl = this.renderRowsTable(t, sum.threads?.topGroups, [
-          { w: 50, get: r => `${r.count}x`, color: (_r, th) => th.ansi4 },
-          { w: 180, get: r => (r.sampleThreads ?? []).join(", "), color: (_r, th) => th.dim },
-          { get: r => r.topFrames?.[0] ?? "(no frames)" },
-        ], "No lock contention or thread stack groups in this snapshot.");
-      }
-    } else if (this.detailTab === "diff") {
-      const d = this.diffResult;
-      bodyEl = !d
-        ? div().flex_none().p(12).rounded(8).bg(t.raised).text_size(11.5).text_color(t.dim)
-            .child("Mark a snapshot with [A] on the left, then select target snapshot B to inspect CPU & memory deltas.")
-        : v_flex().w_full().flex_none().gap(8)
-            .child(div().text_size(11.5).text_color(t.muted).child(`Baseline ${d.baseline.id} → Target ${d.target.id}`))
-            .child(this.renderRowsTable(t, d.cpuPctDeltas, [
-              { w: 76, get: r => `${r.delta > 0 ? "+" : ""}${r.delta}%`, color: (r, th) => (r.delta > 0 ? th.ansi1 : th.ansi2) },
-              { w: 110, get: r => `${r.before}% → ${r.after}%`, color: (_r, th) => th.dim },
-              { get: r => r.key },
-            ], "No significant CPU % delta between A and B."));
-    } else {
-      bodyEl = v_flex().w_full().flex_none().gap(8)
-        .when((sum.highlights?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
-          .child(div().text_size(10.5).font_medium().text_color(t.dim).child("HIGHLIGHTS"))
-          .children((sum.highlights ?? []).map(h => div().text_size(11.5).text_color(t.foreground).child(`• ${h}`)))))
-        .when((sum.cpu?.topSelf?.length ?? 0) > 0, el => el.child(this.renderRowsTable(t, sum.cpu.topSelf.slice(0, 6), [
+    let bodyEl = null;
+    if (snap) {
+      if (this.detailTab === "hot") {
+        bodyEl = this.renderRowsTable(t, sum.cpu?.topSelf, [
           { w: 60, get: r => `${r.pct}%`, color: (r, th) => (r.pct >= 20 ? th.ansi1 : th.ansi3) },
+          { w: 68, get: r => `${r.samples} smp`, color: (_r, th) => th.dim },
           { get: r => r.method },
-        ], "")));
+        ], "No CPU execution samples recorded in this snapshot.", r => r.pct, (r, th) => (r.pct >= 20 ? th.ansi1 : th.ansi3));
+      } else if (this.detailTab === "alloc") {
+        const rows = (sum.alloc?.topClasses?.length ?? 0) > 0 ? sum.alloc.topClasses : sum.heap?.topClasses;
+        const totalHeapBytes = Math.max(1, sum.heap?.totalBytes ?? 1);
+        bodyEl = this.renderRowsTable(t, rows, [
+          { w: 76, get: r => r.mb !== undefined ? `${r.mb} MB` : fmtMb(r.bytes), color: (_r, th) => th.accent },
+          { w: 72, get: r => r.pct !== undefined ? `${r.pct}%` : `${r.instances}x`, color: (_r, th) => th.dim },
+          { get: r => r.className },
+        ], "No allocation or heap histogram entries in this snapshot.", r => r.pct ?? (r.bytes * 100 / totalHeapBytes), (_r, th) => th.accent);
+      } else if (this.detailTab === "locks") {
+        if ((sum.locks?.topContended?.length ?? 0) > 0) {
+          bodyEl = this.renderRowsTable(t, sum.locks.topContended, [
+            { w: 78, get: r => `${r.waitMs} ms`, color: (_r, th) => th.ansi1 },
+            { w: 56, get: r => `${r.count}x`, color: (_r, th) => th.dim },
+            { get: r => r.monitor },
+          ], "No lock contention.");
+        } else {
+          bodyEl = this.renderRowsTable(t, sum.threads?.topGroups, [
+            { w: 50, get: r => `${r.count}x`, color: (_r, th) => th.ansi4 },
+            { w: 180, get: r => (r.sampleThreads ?? []).join(", "), color: (_r, th) => th.dim },
+            { get: r => r.topFrames?.[0] ?? "(no frames)" },
+          ], "No lock contention or thread stack groups in this snapshot.");
+        }
+      } else if (this.detailTab === "diff") {
+        const d = this.diffResult;
+        bodyEl = !d
+          ? div().flex_none().p(12).rounded(9).bg(t.chrome).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
+              .child("Mark a snapshot with [A] on the left, then select target snapshot B to inspect CPU & memory deltas.")
+          : v_flex().w_full().flex_none().gap(8)
+              .child(div().text_size(11.5).text_color(t.muted).child(`Baseline ${d.baseline.id} → Target ${d.target.id}`))
+              .child(this.renderRowsTable(t, d.cpuPctDeltas, [
+                { w: 76, get: r => `${r.delta > 0 ? "+" : ""}${r.delta}%`, color: (r, th) => (r.delta > 0 ? th.ansi1 : th.ansi2) },
+                { w: 110, get: r => `${r.before}% → ${r.after}%`, color: (_r, th) => th.dim },
+                { get: r => r.key },
+              ], "No significant CPU % delta between A and B.", r => Math.abs(r.delta), (r, th) => (r.delta > 0 ? th.ansi1 : th.ansi2)));
+      } else {
+        bodyEl = v_flex().w_full().flex_none().gap(8)
+          .when((sum.highlights?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(11).gap(5).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+            .child(div().text_size(10.5).font_medium().text_color(t.dim).child("HIGHLIGHTS"))
+            .children((sum.highlights ?? []).map(h => div().text_size(11.5).text_color(t.foreground).child(`• ${h}`)))))
+          .when((sum.cpu?.topSelf?.length ?? 0) > 0, el => el.child(this.renderRowsTable(t, sum.cpu.topSelf.slice(0, 6), [
+            { w: 60, get: r => `${r.pct}%`, color: (r, th) => (r.pct >= 20 ? th.ansi1 : th.ansi3) },
+            { get: r => r.method },
+          ], "", r => r.pct, (r, th) => (r.pct >= 20 ? th.ansi1 : th.ansi3))));
+      }
     }
 
     return v_flex().flex_1().h_full().min_w(0)
-      .child(h_flex().w_full().h(34).px(12).gap(6).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
-        .child(h_flex().gap(4).items_center()
+      .child(h_flex().w_full().h(30).px(12).gap(14).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
+        .child(h_flex().gap(14).h_full().items_center()
           .child(tabBtn("overview", "Overview"))
           .child(tabBtn("hot", "Hot Methods"))
           .child(tabBtn("alloc", "Alloc / GC"))
           .child(tabBtn("locks", "Locks / Threads"))
           .child(tabBtn("diff", "Diff (A→B)")))
-        .when(Boolean(snap), el => el.child(h_flex().gap(5).flex_none().items_center()
+        .when(Boolean(snap), el => el.child(h_flex().gap(6).flex_none().items_center()
           .when(Boolean(snap.flamegraphPath), el2 => el2.child(
-            this.pill(t, "open-flame", "Flamegraph ↗", false, () => this.openFlamegraph(snap), "Open interactive HTML flamegraph", t.accent)
+            this.actionBtn(t, "open-flame", "Flamegraph ↗", t.accent, () => this.openFlamegraph(snap), true, "Open interactive HTML flamegraph")
           ))
-          .child(this.pill(t, "send-agent", "Send to Agent", false, (_e, cx) => this.sendToAgent(snap, cx), "Send snapshot summary to idle agent via hc send", t.ansi2)))))
-      .child(v_flex().id("prof-right-scroll").flex_1().min_h(0).p(10).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
-        .child(bodyEl));
+          .child(this.actionBtn(t, "send-agent", "Send to Agent", t.ansi2, (_e, cx) => this.sendToAgent(snap, cx), true, "Send snapshot summary to idle agent via hc send")))))
+      .when(!snap, el => el.child(this.renderEmptySnapState(t, cx)))
+      .when(Boolean(snap), el => el.child(v_flex().id("prof-right-scroll").flex_1().min_h(0).p(12).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
+        .child(bodyEl)));
   }
 
   render(cx) {
     const t = theme();
     const bare = props()?.bare === true;
+    const isEmpty = !this.busy && !this.error && this.jvms.length === 0 && this.snapshots.length === 0;
     return v_flex().id("studio-profile-root").size_full().min_h(0).bg(t.background)
       .when(!bare, el => el.rounded(10).border_1().border_color(t.border))
       .child(this.renderHeader(t, cx))
       .when(Boolean(this.error), el => el.child(div().w_full().flex_none().px(12).py(6).bg(t.ansi1 + "20").border_b(1).border_color(t.ansi1 + "55")
         .text_size(11.5).text_color(t.ansi1).child(this.error)))
-      .child(h_flex().flex_1().min_h(0).w_full()
+      .when(isEmpty, el => el.child(this.renderEmptySnapState(t, cx)))
+      .when(!isEmpty, el => el.child(h_flex().flex_1().min_h(0).w_full()
         .child(this.renderLeftPane(t, cx))
-        .child(this.renderDetails(t, cx)));
+        .child(this.renderDetails(t, cx))));
   }
 }

@@ -321,7 +321,7 @@ export default class Tabs extends View {
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
-    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("usage") ? 104 : 0) + 148;
+    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("usage") ? 104 : 0) + 188;
     const iconWidths = (enabled.filter(panel => panel === "files" || panel === "changes" || panel === "usage").length + 2) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
@@ -430,9 +430,10 @@ export default class Tabs extends View {
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
-      .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        .when(panelIcons, el => el.child(bottomButton("runner", "Run", "mods/studio-runner/icons/play.svg", runBadge)))
-        .when(panelIcons, el => el.child(bottomButton("profile", "Profile", "mods/studio-profile/icons/flame.svg", profBadge)))
+      .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(3)
+        .when(panelIcons, el => el.child(bottomButton("runner", "Runner", "mods/studio-runner/icons/play.svg", runBadge)))
+        .when(panelIcons, el => el.child(bottomButton("profile", "Profiler", "mods/studio-profile/icons/flame.svg", profBadge)))
+        .when(panelIcons && (enabled.includes("files") || enabled.includes("changes") || enabled.includes("usage")), el => el.child(div().w(1).h(14).mx(3).bg(t.border).flex_none()))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Review", "mods/studio-review/icons/review.svg")))
         .when(panelIcons && enabled.includes("usage"), el => el.child(panelButton("usage", "Usage", "mods/studio-usage/usage.svg", usageBadge)))

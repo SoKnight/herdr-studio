@@ -234,10 +234,9 @@
                       "id": "bottom-panel",
                       "type": "column",
                       "hidden": true,
-                      "size": { "px": 280 },
+                      "size": { "px": 290 },
                       "min": 160,
                       "max": 620,
-                      "padding": [0, 1],
                       "children": [
                         {
                           "id": "bottom-body",
