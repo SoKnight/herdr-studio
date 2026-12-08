@@ -334,12 +334,12 @@ export default class StudioProfile extends View {
   }
 
   segGroup(t, children) {
-    return h_flex().h(24).p(2).gap(2).flex_none().items_center().rounded(7).bg(t.raised).border(1).border_color(t.border)
+    return h_flex().h(22).p(1).gap(1).flex_none().items_center().rounded(6).bg(t.raised).border(1).border_color(t.border)
       .children(children);
   }
 
   segBtn(t, id, label, active, onClick, tip = null, accent = null) {
-    return h_flex().id(id).h(19).px(8).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+    return h_flex().id(id).h(18).px(7).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
       .text_size(11).on_mouse_down("left", stop).on_click(onClick)
       .when(active && !accent, e => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(active && Boolean(accent), e => e.bg(accent + "28").text_color(accent).font_medium())
@@ -349,9 +349,9 @@ export default class StudioProfile extends View {
   }
 
   actionBtn(t, id, label, tint, onClick, enabled = true, tip = null) {
-    return h_flex().id(id).h(24).px(9).gap(5).flex_none().items_center().rounded(6)
-      .when(enabled, e => e.cursor_pointer().bg(tint + "20").border(1).border_color(tint + "55").text_color(tint)
-        .hover(s => s.bg(tint + "30").border_color(tint + "88")).on_mouse_down("left", stop).on_click(onClick))
+    return h_flex().id(id).h(22).px(8).gap(4).flex_none().items_center().rounded(6)
+      .when(enabled, e => e.cursor_pointer().bg(tint + "1E").border(1).border_color(tint + "50").text_color(tint)
+        .hover(s => s.bg(tint + "2E").border_color(tint + "80")).on_mouse_down("left", stop).on_click(onClick))
       .when(!enabled, e => e.bg(t.raised).border(1).border_color(t.border).text_color(t.dim).opacity(0.65))
       .text_size(11).font_medium()
       .when(Boolean(tip), e => e.tooltip(tip))
@@ -366,24 +366,20 @@ export default class StudioProfile extends View {
       .tooltip(tooltip)
       .on_mouse_down("left", stop)
       .on_click(onClick)
-      .child(icon(iconName, 13));
+      .child(icon(iconName, 13.5));
   }
 
-  renderHeader(t, cx) {
+  renderHeader(t, bare, cx) {
     const engineLabel = this.engines.asprof ? "asprof + JFR" : (this.engines.jfr ? "JFR" : "No JDK");
     const appJvms = this.jvms.filter(j => !j.isDaemon);
     const shownJvms = (appJvms.length > 0 ? appJvms : this.jvms).slice(0, 3);
     const canRec = Boolean(this.selectedPid) && !this.busy;
 
-    return h_flex().w_full().h(36).px(12).gap(8).flex_none().items_center().justify_between()
-      .bg(t.chrome).border_b(1).border_color(t.border)
+    return h_flex().w_full().h(bare ? 34 : 42).px(12).gap(8).flex_none().items_center().justify_between()
+      .when(!bare, e => e.border_b(1).border_color(t.border))
       .child(h_flex().gap(8).items_center().min_w(0)
-        .child(this.segGroup(t, [
-          this.segBtn(t, "sw-runner", "Runner", false, () => run("studio-tabs.open-runner"), "Switch to Runner"),
-          this.segBtn(t, "sw-profiler", "Profiler", true, () => {}, "JVM Profiler"),
-        ]))
-        .child(div().h(20).px(7).flex().items_center().rounded(6).bg(t.raised).border(1).border_color(t.border)
-          .text_size(10.5).text_color(t.muted).child(engineLabel))
+        .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("Profiler"))
+        .child(div().text_size(11.5).text_color(t.dim).child(engineLabel))
         .when(shownJvms.length > 0, el => el.child(h_flex().gap(4).items_center()
           .children(shownJvms.map(j => this.segBtn(t, `prof-jvm-${j.pid}`, shortJvmName(j), this.selectedPid === j.pid, (_e, cx) => {
             this.selectedPid = j.pid;
@@ -410,7 +406,7 @@ export default class StudioProfile extends View {
           .child(this.iconBtn(t, "prof-threads", "threads", "Capture Thread Dump", (_e, cx) => this.captureInstant("thread-dump", cx), t.ansi4))
           .child(this.iconBtn(t, "prof-heap", "heap", "Capture Heap Histogram", (_e, cx) => this.captureInstant("heap-histogram", cx), t.accent))
           .child(this.iconBtn(t, "prof-refresh", "refresh", "Refresh JVMs and snapshots", (_e, cx) => this.refreshAll(cx)))
-          .child(this.iconBtn(t, "prof-close", "close", "Hide bottom panel", () => run("studio-tabs.close-bottom")))));
+          .child(this.iconBtn(t, "prof-close", "close", "Hide Profiler panel", () => run("studio-tabs.close-bottom")))));
   }
 
   renderLeftPane(t, cx) {
@@ -420,9 +416,9 @@ export default class StudioProfile extends View {
       .child(div().text_size(9.5).text_color(t.dim).child(lbl))
       .child(div().text_size(12).font_medium().text_color(col ?? t.foreground).child(val));
 
-    return v_flex().w(276).h_full().flex_none().bg(t.chrome).border_r(1).border_color(t.border)
-      .child(v_flex().id("prof-left-scroll").flex_1().min_h(0).p(8).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.leftScroll)
-        .child(v_flex().w_full().flex_none().p(10).gap(6).rounded(9).bg(t.background).border(1).border_color(deadlocks > 0 ? t.ansi1 : t.border)
+    return v_flex().w(276).h_full().flex_none().border_r(1).border_color(t.border)
+      .child(v_flex().id("prof-left-scroll").flex_1().min_h(0).px(8).py(6).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.leftScroll)
+        .child(v_flex().w_full().flex_none().p(9).gap(6).rounded(8).bg(t.raised).border(1).border_color(deadlocks > 0 ? t.ansi1 : t.border)
           .child(h_flex().w_full().justify_between().items_center()
             .child(div().text_size(10.5).font_medium().text_color(t.dim).child(this.selectedPid ? `LIVE JVM · PID ${this.selectedPid}` : "NO LIVE JVM"))
             .when(Boolean(m?.uptimeSec), el => el.child(div().text_size(10.5).text_color(t.dim).child(`up ${Math.round(m.uptimeSec)}s`))))
@@ -433,26 +429,26 @@ export default class StudioProfile extends View {
           .when(deadlocks > 0, el => el.child(div().text_size(11).font_medium().text_color(t.ansi1).child(`⚠ ${deadlocks} Java deadlock(s) detected`)))
           .when(Boolean(m?.heapSummary), el => el.child(div().w_full().truncate().text_size(10.5).text_color(t.dim).child(m.heapSummary)))
           .when(!m && !this.selectedPid, el => el.child(div().text_size(11).text_color(t.dim).child("Launch a JVM in Runner to inspect live metrics."))))
-        .child(h_flex().w_full().flex_none().justify_between().items_center().px(4).pt(2)
+        .child(h_flex().w_full().flex_none().justify_between().items_center().px(4)
           .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`SNAPSHOTS (${this.snapshots.length})`))
           .when(Boolean(this.baselineSnapId), el => el.child(this.segBtn(t, "clear-base", `Base: ${this.baselineSnapId.slice(0, 8)} ✕`, true, (_e, cx) => {
             this.baselineSnapId = null;
             this.diffResult = null;
             cx.notify();
           }))))
-        .when(this.snapshots.length === 0, el => el.child(div().flex_none().p(8).rounded(8).bg(t.background).border(1).border_color(t.border)
+        .when(this.snapshots.length === 0, el => el.child(div().flex_none().p(8).rounded(8).bg(t.raised).border(1).border_color(t.border)
           .text_size(11).text_color(t.dim).child("No saved snapshots yet.")))
         .children(this.snapshots.map((s, i) => {
           const sel = this.selectedSnapId === s.id;
           const isBase = this.baselineSnapId === s.id;
           const kindTag = s.kind === "threads" ? "TD" : (s.kind === "heap" ? "HEAP" : (s.event || "JFR").toUpperCase());
           const tagTint = s.status === "recording" ? t.ansi1 : (s.kind === "threads" ? t.ansi4 : (s.kind === "heap" ? t.ansi3 : t.accent));
-          return h_flex().id(`snap-row-${i}`).w_full().flex_none().px(8).py(6).gap(6).items_center().rounded(8).cursor_pointer()
+          return h_flex().id(`snap-row-${i}`).w_full().flex_none().px(8).py(5).gap(6).items_center().rounded(7).cursor_pointer()
             .when(sel, el => el.bg(t.selected))
             .when(!sel, el => el.hover(st => st.bg(t.hover)))
             .on_mouse_down("left", stop)
             .on_click((_e, cx) => this.selectSnapshot(s.id, cx))
-            .child(div().px(5).py(1).rounded(5).bg(tagTint + "1E").text_size(9.5).font_medium().text_color(tagTint).child(kindTag))
+            .child(div().px(5).py(1).rounded(4).bg(tagTint + "1E").text_size(9.5).font_medium().text_color(tagTint).child(kindTag))
             .child(v_flex().flex_1().min_w(0).gap(1)
               .child(div().w_full().truncate().text_size(11.5).text_color(t.foreground).child(s.configName || s.label || s.id))
               .child(div().w_full().truncate().text_size(10.5).text_color(t.dim)
@@ -472,10 +468,10 @@ export default class StudioProfile extends View {
 
   renderRowsTable(t, rows, columns, emptyText, pctFn = null, barTint = null) {
     if (!rows || rows.length === 0) {
-      return div().flex_none().p(12).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+      return div().flex_none().p(10).rounded(8).bg(t.raised).border(1).border_color(t.border)
         .text_size(11.5).text_color(t.dim).child(emptyText);
     }
-    return v_flex().w_full().flex_none().rounded(9).bg(t.chrome).border(1).border_color(t.border).p(8).gap(4)
+    return v_flex().w_full().flex_none().rounded(8).bg(t.raised).border(1).border_color(t.border).p(8).gap(4)
       .children(rows.slice(0, 18).map((row, idx) => {
         const pct = pctFn ? Math.max(0, Math.min(100, Number(pctFn(row) || 0))) : null;
         return v_flex().id(`tbl-${idx}`).w_full().flex_none().gap(3).py(2).px(4)
@@ -486,26 +482,23 @@ export default class StudioProfile extends View {
               .truncate().text_size(11.5)
               .text_color(col.color ? col.color(row, t) : t.foreground)
               .child(String(col.get(row) ?? "")))))
-          .when(pct !== null, el => el.child(div().w_full().h(3).rounded(2).bg(t.raised)
+          .when(pct !== null, el => el.child(div().w_full().h(3).rounded(2).bg(t.chrome)
             .child(div().h_full().rounded(2).w(`${Math.max(2, pct)}%`).bg(barTint ? barTint(row, t) : t.accent))));
       }));
   }
 
   renderEmptySnapState(t, cx) {
-    return v_flex().flex_1().w_full().min_h(0).items_center().justify_center().p(16)
-      .child(v_flex().w_full().max_w(450).p(16).gap(10).rounded(10).bg(t.chrome).border(1).border_color(t.border)
-        .child(h_flex().gap(10).items_center()
-          .child(div().size(32).flex().items_center().justify_center().rounded(8).bg(t.raised).border(1).border_color(t.border)
-            .text_color(t.accent).child(icon("flame", 15)))
-          .child(v_flex().gap(2).min_w(0).flex_1()
-            .child(div().text_size(13).font_medium().text_color(t.foreground).child(this.selectedPid ? `Ready to profile PID ${this.selectedPid}` : "No JVM process attached"))
-            .child(div().text_size(11.5).text_color(t.dim).child(this.selectedPid
-              ? "Record a JFR CPU/Alloc/Lock snapshot, capture thread dumps, or open a Runner configuration with JFR."
-              : "Start a Gradle or JVM configuration in Runner (or any local Java process) and click Refresh."))))
-        .when(Boolean(this.selectedPid), el => el.child(h_flex().gap(6).pt(2)
-          .child(this.actionBtn(t, "empty-rec", "● Record 10s", t.ansi1, (_e, cx) => this.recordSnapshot(cx)))
-          .child(this.actionBtn(t, "empty-td", "Thread Dump", t.ansi4, (_e, cx) => this.captureInstant("thread-dump", cx)))
-          .child(this.actionBtn(t, "empty-heap", "Heap Histogram", t.accent, (_e, cx) => this.captureInstant("heap-histogram", cx))))));
+    return v_flex().flex_1().w_full().min_h(0).items_center().justify_center().gap(6).px(16)
+      .child(div().text_size(12.5).text_color(t.muted)
+        .child(this.selectedPid ? `Ready to profile PID ${this.selectedPid}` : "No live JVM process"))
+      .child(div().text_size(11.5).text_color(t.dim)
+        .child(this.selectedPid
+          ? "Record a JFR snapshot, capture thread dumps, or inspect heap class allocations."
+          : "Start a Gradle or JVM configuration in Runner (or any Java app) and click Refresh."))
+      .when(Boolean(this.selectedPid), el => el.child(h_flex().gap(6).pt(6)
+        .child(this.actionBtn(t, "empty-rec", "● Record 10s", t.ansi1, (_e, cx) => this.recordSnapshot(cx)))
+        .child(this.actionBtn(t, "empty-td", "Thread Dump", t.ansi4, (_e, cx) => this.captureInstant("thread-dump", cx)))
+        .child(this.actionBtn(t, "empty-heap", "Heap Histogram", t.accent, (_e, cx) => this.captureInstant("heap-histogram", cx)))));
   }
 
   renderDetails(t, cx) {
@@ -513,7 +506,7 @@ export default class StudioProfile extends View {
     const sum = this.selectedSummary ?? {};
     const tabBtn = (id, label) => {
       const on = this.detailTab === id;
-      return h_flex().id(`ptab-${id}`).h(30).px(2).flex_none().items_center().cursor_pointer()
+      return h_flex().id(`ptab-${id}`).h(28).px(2).flex_none().items_center().cursor_pointer()
         .text_size(11.5).on_mouse_down("left", stop).on_click((_e, cx) => {
           this.detailTab = id;
           if (id === "diff" && this.baselineSnapId && this.selectedSnapId) this.loadDiff(this.baselineSnapId, this.selectedSnapId, cx);
@@ -557,7 +550,7 @@ export default class StudioProfile extends View {
       } else if (this.detailTab === "diff") {
         const d = this.diffResult;
         bodyEl = !d
-          ? div().flex_none().p(12).rounded(9).bg(t.chrome).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
+          ? div().flex_none().p(10).rounded(8).bg(t.raised).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
               .child("Mark a snapshot with [A] on the left, then select target snapshot B to inspect CPU & memory deltas.")
           : v_flex().w_full().flex_none().gap(8)
               .child(div().text_size(11.5).text_color(t.muted).child(`Baseline ${d.baseline.id} → Target ${d.target.id}`))
@@ -568,7 +561,7 @@ export default class StudioProfile extends View {
               ], "No significant CPU % delta between A and B.", r => Math.abs(r.delta), (r, th) => (r.delta > 0 ? th.ansi1 : th.ansi2)));
       } else {
         bodyEl = v_flex().w_full().flex_none().gap(8)
-          .when((sum.highlights?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(11).gap(5).rounded(9).bg(t.chrome).border(1).border_color(t.border)
+          .when((sum.highlights?.length ?? 0) > 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8).bg(t.raised).border(1).border_color(t.border)
             .child(div().text_size(10.5).font_medium().text_color(t.dim).child("HIGHLIGHTS"))
             .children((sum.highlights ?? []).map(h => div().text_size(11.5).text_color(t.foreground).child(`• ${h}`)))))
           .when((sum.cpu?.topSelf?.length ?? 0) > 0, el => el.child(this.renderRowsTable(t, sum.cpu.topSelf.slice(0, 6), [
@@ -579,7 +572,7 @@ export default class StudioProfile extends View {
     }
 
     return v_flex().flex_1().h_full().min_w(0)
-      .child(h_flex().w_full().h(30).px(12).gap(14).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
+      .child(h_flex().w_full().h(28).px(12).gap(14).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
         .child(h_flex().gap(14).h_full().items_center()
           .child(tabBtn("overview", "Overview"))
           .child(tabBtn("hot", "Hot Methods"))
@@ -592,7 +585,7 @@ export default class StudioProfile extends View {
           ))
           .child(this.actionBtn(t, "send-agent", "Send to Agent", t.ansi2, (_e, cx) => this.sendToAgent(snap, cx), true, "Send snapshot summary to idle agent via hc send")))))
       .when(!snap, el => el.child(this.renderEmptySnapState(t, cx)))
-      .when(Boolean(snap), el => el.child(v_flex().id("prof-right-scroll").flex_1().min_h(0).p(12).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
+      .when(Boolean(snap), el => el.child(v_flex().id("prof-right-scroll").flex_1().min_h(0).px(12).py(8).gap(8).overflow_y_scrollbar().mode("hover").track_scroll(this.rightScroll)
         .child(bodyEl)));
   }
 
@@ -600,9 +593,9 @@ export default class StudioProfile extends View {
     const t = theme();
     const bare = props()?.bare === true;
     const isEmpty = !this.busy && !this.error && this.jvms.length === 0 && this.snapshots.length === 0;
-    return v_flex().id("studio-profile-root").size_full().min_h(0).bg(t.background)
-      .when(!bare, el => el.rounded(10).border_1().border_color(t.border))
-      .child(this.renderHeader(t, cx))
+    return v_flex().id("studio-profile-root").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .child(this.renderHeader(t, bare, cx))
       .when(Boolean(this.error), el => el.child(div().w_full().flex_none().px(12).py(6).bg(t.ansi1 + "20").border_b(1).border_color(t.ansi1 + "55")
         .text_size(11.5).text_color(t.ansi1).child(this.error)))
       .when(isEmpty, el => el.child(this.renderEmptySnapState(t, cx)))
