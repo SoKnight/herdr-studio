@@ -6,7 +6,7 @@ import { copyTextToClipboard, openFileJumpOverlay } from "./file-jump.js";
 const stop = (_e, cx) => cx.stop_propagation();
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
 const escHtml = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const selectableBlock = (id, text) => TextView.html(id, `<span>${escHtml(text).replace(/\n/g, "<br>")}</span>`).selectable(true);
+const selectableBlock = (id, text) => TextView.html(id, `<span>${escHtml(text).replace(/\n/g, "<br>")}</span>`).selectable(true).scrollable(false);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 const pctWidth = pct => {
@@ -24,6 +24,11 @@ const statPill = (text, color) => h_flex().h(20).px(7).gap(5).flex_none().items_
   .child(div().size(5).rounded_full().flex_none().bg(color))
   .child(div().text_size(10.5).font_medium().text_color(color).child(text));
 
+const metricTile = (t, label, value, color = t.foreground) => v_flex().flex_none().px(10).py(6).gap(2)
+  .rounded(7).bg(t.raised).border(1).border_color(t.border)
+  .child(div().text_size(10).text_color(t.dim).child(label))
+  .child(div().font_family(monoFont()).text_size(12).font_semibold().text_color(color).child(String(value)));
+
 function taskStatusMeta(t, status) {
   switch (status) {
     case "running":    return { badge: "RUNNING",    color: t.working, spin: true };
@@ -35,6 +40,12 @@ function taskStatusMeta(t, status) {
     case "skipped":    return { badge: "SKIPPED",    color: t.dim,     spin: false };
     default:           return { badge: null,         color: t.muted,   spin: false };
   }
+}
+
+function renderAccentCard(t, stripeColor, bodyEl) {
+  return h_flex().w_full().flex_none().rounded(9).overflow_hidden().bg(t.surface).border(1).border_color(t.border)
+    .child(div().w(3).flex_none().bg(stripeColor))
+    .child(v_flex().flex_1().min_w(0).p(11).gap(6).child(bodyEl));
 }
 
 function renderIssueCard(view, t, r, iss, idx) {
@@ -80,10 +91,11 @@ function renderIssueCard(view, t, r, iss, idx) {
           .child(div().text_size(11).child("↗"))))));
 }
 
-function renderBanner(t, r, data) {
+function renderBanner(view, t, r, data) {
   const live = r.state === "live";
   const build = data.build ?? {};
   const stats = data.stats ?? {};
+  const tasks = data.tasks ?? [];
   const outcome = build.outcome;
 
   let statusColor = t.muted;
@@ -111,6 +123,16 @@ function renderBanner(t, r, data) {
     ? "Config cache reused"
     : (build.configCache === "stored" ? "Config cache stored" : (build.configCache === "calculating" ? "Calculating graph" : null));
 
+  const subToggle = (val, label) => {
+    const on = (view.vizSubTab || "result") === val;
+    return div().id(`viz-sub-${val}`).px(7).py(2).rounded(4).cursor_pointer().text_size(10.5)
+      .when(on, el => el.bg(t.selected).font_medium().text_color(t.foreground))
+      .when(!on, el => el.text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)))
+      .on_mouse_down("left", stop)
+      .on_click((_e, cx) => { view.vizSubTab = val; cx.notify(); })
+      .child(label);
+  };
+
   return h_flex().w_full().flex_none().px(12).py(8).gap(10).items_center().justify_between()
     .rounded(9).bg(t.surface).border(1).border_color(t.border)
     .child(h_flex().gap(8).items_center().min_w(0)
@@ -122,6 +144,9 @@ function renderBanner(t, r, data) {
       .when(Boolean(build.elapsed), el => el.child(div().font_family(monoFont()).text_size(10.5).text_color(t.dim).child(build.elapsed)))
       .when(Boolean(cacheLabel), el => el.child(pill(t, cacheLabel, t.muted, "14"))))
     .child(h_flex().gap(5).flex_none().items_center()
+      .when(!live && tasks.length > 0, el => el.child(h_flex().gap(2).p(1).rounded(5).bg(t.raised).border(1).border_color(t.border)
+        .child(subToggle("result", "Result"))
+        .child(subToggle("tasks", `Tasks (${tasks.length})`))))
       .when((stats.totalTasks ?? 0) > 0, el => el.child(pill(t, `${stats.totalTasks} tasks`, t.muted, "16")))
       .when((stats.executed ?? 0) > 0, el => el.child(pill(t, `${stats.executed} ran`, t.ansi2)))
       .when((stats.cached ?? 0) > 0, el => el.child(pill(t, `${stats.cached} cache`, t.ansi6)))
@@ -193,7 +218,7 @@ function renderTaskTreeSection(view, t, tasks) {
         .child(filterChip("all", "All"))
         .child(filterChip("active", "Active"))
         .child(filterChip("failed", "Failed"))))
-    .when(filtered.length === 0, el => el.child(div().py(6).text_size(11).text_color(t.dim).child("No tasks match filter.")))
+    .when(filtered.length === 0, el => el.child(div().py(6).text_size(11).text_color(t.dim).child("Waiting for Gradle tasks…")))
     .children(groups.map((grp, gi) => {
       const collapsed = view.collapsedModules.has(grp.mod);
       const anyFailed = grp.items.some(x => x.status === "failed");
@@ -235,106 +260,107 @@ function renderTaskTreeSection(view, t, tasks) {
     }));
 }
 
-function renderAccentCard(t, stripeColor, bodyEl) {
-  return h_flex().w_full().flex_none().rounded(9).overflow_hidden().bg(t.surface).border(1).border_color(t.border)
-    .child(div().w(3).flex_none().bg(stripeColor))
-    .child(v_flex().flex_1().min_w(0).p(11).gap(5).child(bodyEl));
-}
-
-function renderRightDetails(view, t, r, data) {
+function renderTaskMonitor(view, t, r, data) {
   const live = r.state === "live";
-  const build = data.build ?? {};
-  const stats = data.stats ?? {};
+  const workers = data.workers ?? [];
   const tasks = data.tasks ?? [];
   const issues = data.issues ?? [];
-  const selectedTask = view.selectedTaskPath ? tasks.find(tk => tk.path === view.selectedTaskPath) : null;
+  const showWorkers = workers.length > 0 || (live && r.kind === "gradle");
+  const showTasks = tasks.length > 0 || r.kind === "gradle";
+  const selectedIssues = view.selectedTaskPath ? issues.filter(iss => iss.task === view.selectedTaskPath) : [];
 
-  if (selectedTask) {
-    const taskIssues = issues.filter(iss => iss.task === selectedTask.path);
-    const meta = taskStatusMeta(t, selectedTask.status);
-    const taskLogText = (selectedTask.logLines ?? []).join("\n");
-    return v_flex().w_full().gap(8)
-      .child(h_flex().w_full().flex_none().px(10).py(7).gap(8).items_center().justify_between()
-        .rounded(8).bg(t.surface).border(1).border_color(t.border)
-        .child(h_flex().gap(7).items_center().min_w(0)
-          .child(div().size(7).rounded_full().flex_none().bg(meta.color))
-          .child(div().truncate().font_family(monoFont()).text_size(12).font_semibold().text_color(t.foreground).child(selectedTask.path))
-          .when(Boolean(meta.badge), el => el.child(pill(t, meta.badge, meta.color))))
-        .child(div().id("viz-task-clear").px(7).py(2).rounded(5).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
-          .text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", stop)
-          .on_click((_e, cx) => { view.selectedTaskPath = null; cx.notify(); })
-          .child("Show all")))
-      .children(taskIssues.map((iss, idx) => renderIssueCard(view, t, r, iss, idx)))
-      .when(Boolean(taskLogText), el => el.child(v_flex().w_full().flex_none().p(10).gap(4).rounded(8)
-        .bg(t.surface).border(1).border_color(t.border)
-        .child(div().text_size(10).font_semibold().text_color(t.dim).child("TASK OUTPUT"))
-        .child(div().w_full().font_family(monoFont()).text_size(11).text_color(t.muted)
-          .child(selectableBlock("viz-tk-logs", taskLogText)))))
-      .when(taskIssues.length === 0 && !taskLogText, el => el.child(div().p(12).rounded(8)
-        .bg(t.surface).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
-        .child("No captured output lines for this task.")));
-  }
+  return h_flex().flex_1().w_full().min_h(0).min_w(0).gap(10)
+    .child(v_flex().id("viz-workers-scroll").w(340).h_full().min_h(0).flex_none().pr(8).gap(8)
+      .overflow_y_scrollbar().mode("hover").track_scroll(view.vizLeftScroll)
+      .when(showWorkers, el => el.child(renderWorkersSection(t, workers, live && r.kind === "gradle")))
+      .when(!showWorkers, el => el.child(v_flex().w_full().flex_none().p(10).gap(5)
+        .rounded(9).bg(t.surface).border(1).border_color(t.border)
+        .child(div().text_size(10).font_semibold().text_color(t.dim).child("EXECUTION MONITOR"))
+        .child(div().font_family(monoFont()).text_size(11).text_color(t.foreground).child(`kind: ${r.kind || "shell"}`))
+        .when(Boolean(r.terminal), el2 => el2.child(div().font_family(monoFont()).text_size(11).text_color(t.muted).child(`terminal: ${r.terminal}`)))
+        .when(Boolean(r.jvmPid), el2 => el2.child(div().font_family(monoFont()).text_size(11).text_color(t.accent).child(`JVM PID: ${r.jvmPid}`))))))
+    .child(v_flex().id("viz-tasks-scroll").flex_1().h_full().min_h(0).min_w(0).pr(10).gap(8)
+      .overflow_y_scrollbar().mode("hover").track_scroll(view.vizRightScroll)
+      .when(showTasks, el => el.child(renderTaskTreeSection(view, t, tasks)))
+      .when(selectedIssues.length > 0, el => el.child(v_flex().w_full().flex_none().gap(6)
+        .child(h_flex().w_full().px(2).justify_between().items_center()
+          .child(div().text_size(10).font_semibold().text_color(t.dim).child(`TASK DIAGNOSTICS · ${view.selectedTaskPath}`))
+          .child(div().id("viz-task-clr").px(6).py(1.5).rounded(4).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
+            .text_size(10).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { view.selectedTaskPath = null; cx.notify(); })
+            .child("Clear")))
+        .children(selectedIssues.map((iss, idx) => renderIssueCard(view, t, r, iss, idx)))))
+      .when(!showTasks, el => el.child(renderAccentCard(
+        t,
+        t.working,
+        v_flex().w_full().gap(6)
+          .child(h_flex().w_full().justify_between().items_center()
+            .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Live process running"))
+            .child(div().id("viz-live-open-logs").px(8).py(2).rounded(5).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
+              .text_size(10.5).text_color(t.foreground).hover(s => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => { view.inspectTab = "logs"; cx.notify(); })
+              .child("Open Logs")))
+          .child(div().text_size(11.5).text_color(t.muted).child("Task monitoring is active for Gradle configurations; switch to Logs to view process output."))))));
+}
 
-  const tailLines = (data.rawText || "").split("\n").filter(ln => ln.trim()).slice(-14);
-  const tailText = tailLines.join("\n");
+function renderResultView(view, t, r, data) {
+  const build = data.build ?? {};
+  const stats = data.stats ?? {};
+  const issues = data.issues ?? [];
+  const succeeded = build.outcome === "success" || r.exitCode === 0;
+  const failed = build.outcome === "failed" || (r.exitCode != null && r.exitCode !== 0);
   const errCount = stats.errors ?? 0;
   const warnCount = stats.warnings ?? 0;
   const diagHeader = `DIAGNOSTICS · ${plural(errCount, "error", "errors")}${warnCount > 0 ? ` · ${plural(warnCount, "warning", "warnings")}` : ""}`;
+  const cacheStr = build.configCache === "reused" ? "Reused" : (build.configCache === "stored" ? "Stored" : null);
 
-  return v_flex().w_full().gap(8)
-    .when(issues.length > 0, el => el.child(v_flex().w_full().gap(7)
-      .child(h_flex().w_full().px(2).justify_between().items_center()
-        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(diagHeader)))
-      .children(issues.map((iss, idx) => renderIssueCard(view, t, r, iss, idx)))))
-    .when(!live && (build.outcome === "success" || r.exitCode === 0), el => el.child(renderAccentCard(
+  return v_flex().id("viz-result-scroll").flex_1().w_full().min_h(0).min_w(0).pr(10).gap(10)
+    .overflow_y_scrollbar().mode("hover").track_scroll(view.vizRightScroll)
+    .when(succeeded, el => el.child(renderAccentCard(
       t,
       t.ansi2,
-      v_flex().w_full().gap(4)
+      v_flex().w_full().gap(8)
         .child(div().text_size(12.5).font_semibold().text_color(t.ansi2)
           .child(build.duration ? `Build succeeded in ${build.duration}` : "Execution completed with exit code 0"))
         .when(Boolean(build.actionableSummary), el2 => el2.child(div().font_family(monoFont()).text_size(11).text_color(t.muted)
-          .child(selectableBlock("viz-ok-summary", build.actionableSummary)))))))
-    .when(live && issues.length === 0, el => el.child(v_flex().w_full().flex_none().p(10).gap(4)
-      .rounded(9).bg(t.surface).border(1).border_color(t.border)
-      .child(h_flex().w_full().justify_between().items_center()
-        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("LIVE CONSOLE TAIL"))
-        .child(div().id("viz-open-logs-live").px(6).py(1.5).rounded(5).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
-          .text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", stop)
-          .on_click((_e, cx) => { view.inspectTab = "logs"; cx.notify(); })
-          .child("Full Logs")))
-      .when(!tailText, el2 => el2.child(div().py(4).text_size(11.5).text_color(t.dim).child("Waiting for output…")))
-      .when(Boolean(tailText), el2 => el2.child(div().w_full().p(8).rounded(6).bg(t.raised).border(1).border_color(t.border)
-        .font_family(monoFont()).text_size(11).text_color(t.muted)
-        .child(selectableBlock("viz-live-tail", tailText))))))
-    .when(!live && issues.length === 0 && (build.outcome === "failed" || (r.exitCode != null && r.exitCode !== 0)), el => el.child(renderAccentCard(
+          .child(selectableBlock("viz-ok-summary", build.actionableSummary))))
+        .child(h_flex().w_full().gap(8).items_center().flex_wrap()
+          .when(Boolean(build.duration), el2 => el2.child(metricTile(t, "Duration", build.duration)))
+          .when((stats.totalTasks ?? 0) > 0, el2 => el2.child(metricTile(t, "Tasks", stats.totalTasks)))
+          .when((stats.executed ?? 0) > 0, el2 => el2.child(metricTile(t, "Executed", stats.executed, t.ansi2)))
+          .when((stats.cached ?? 0) > 0, el2 => el2.child(metricTile(t, "From cache", stats.cached, t.ansi6)))
+          .when((stats.upToDate ?? 0) > 0, el2 => el2.child(metricTile(t, "Up-to-date", stats.upToDate, t.muted)))
+          .when(Boolean(cacheStr), el2 => el2.child(metricTile(t, "Config cache", cacheStr, t.accent)))
+          .when(warnCount > 0, el2 => el2.child(metricTile(t, "Warnings", warnCount, t.ansi3)))))))
+    .when(issues.length > 0, el => el.child(v_flex().w_full().flex_none().gap(7)
+      .child(div().px(2).text_size(10.5).font_semibold().text_color(t.dim).child(succeeded ? `WARNINGS · ${plural(warnCount, "warning", "warnings")}` : diagHeader))
+      .children(issues.map((iss, idx) => renderIssueCard(view, t, r, iss, idx)))))
+    .when(failed && issues.length === 0, el => el.child(renderAccentCard(
       t,
       t.ansi1,
-      v_flex().w_full().gap(5)
-        .child(h_flex().w_full().justify_between().items_center()
-          .child(div().text_size(12).font_semibold().text_color(t.ansi1).child(`Exited with code ${r.exitCode ?? 1}`))
-          .child(div().id("viz-open-logs-fail").px(7).py(2).rounded(5).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
-            .text_size(10.5).text_color(t.foreground).hover(s => s.bg(t.hover))
-            .on_mouse_down("left", stop)
-            .on_click((_e, cx) => { view.inspectTab = "logs"; cx.notify(); })
-            .child("Open Logs")))
-        .when(Boolean(tailText), el2 => el2.child(div().w_full().p(8).rounded(6).bg(t.raised).border(1).border_color(t.border)
-          .font_family(monoFont()).text_size(11).text_color(t.muted)
-          .child(selectableBlock("viz-fail-tail", tailLines.slice(-12).join("\n"))))))))
-    .when(!live && issues.length === 0 && build.outcome !== "success" && (r.exitCode == null || r.exitCode === 0), el => el.child(v_flex().w_full().flex_none().p(10).gap(5)
-      .rounded(9).bg(t.surface).border(1).border_color(t.border)
-      .child(h_flex().w_full().justify_between().items_center()
-        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(r.reason === "archived" ? "ARCHIVED EXECUTION" : "CONSOLE SUMMARY"))
-        .child(div().id("viz-open-logs-arch").px(6).py(1.5).rounded(5).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
-          .text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+      h_flex().w_full().justify_between().items_center().gap(10)
+        .child(v_flex().flex_1().min_w(0).gap(3)
+          .child(div().text_size(12.5).font_semibold().text_color(t.ansi1).child(`Exited with code ${r.exitCode ?? 1}`))
+          .child(div().text_size(11.5).text_color(t.muted).child("No structured diagnostics matched this failure.")))
+        .child(div().id("viz-open-logs-fail").px(8).py(3).flex_none().rounded(6).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
+          .text_size(11).text_color(t.foreground).hover(s => s.bg(t.hover))
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => { view.inspectTab = "logs"; cx.notify(); })
-          .child("Open Logs")))
-      .when(!tailText, el2 => el2.child(div().text_size(11.5).text_color(t.dim).child("No console output retained for this execution.")))
-      .when(Boolean(tailText), el2 => el2.child(div().w_full().p(8).rounded(6).bg(t.raised).border(1).border_color(t.border)
-        .font_family(monoFont()).text_size(11).text_color(t.muted)
-        .child(selectableBlock("viz-arch-tail", tailLines.slice(-12).join("\n")))))));
+          .child("Open Logs")))))
+    .when(!succeeded && !failed && issues.length === 0, el => el.child(renderAccentCard(
+      t,
+      t.muted,
+      h_flex().w_full().justify_between().items_center().gap(10)
+        .child(v_flex().flex_1().min_w(0).gap(3)
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(r.reason === "archived" ? "Archived execution" : "Execution finished"))
+          .child(div().text_size(11.5).text_color(t.muted).child("Switch to Logs to inspect full terminal output.")))
+        .child(div().id("viz-open-logs-arch").px(8).py(3).flex_none().rounded(6).cursor_pointer().bg(t.raised).border(1).border_color(t.border)
+          .text_size(11).text_color(t.foreground).hover(s => s.bg(t.hover))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { view.inspectTab = "logs"; cx.notify(); })
+          .child("Open Logs")))));
 }
 
 export function renderVisualizePane(view, t, r) {
@@ -346,28 +372,10 @@ export function renderVisualizePane(view, t, r) {
   }
 
   const live = r.state === "live";
-  const workers = data.workers ?? [];
   const tasks = data.tasks ?? [];
-  const showWorkers = workers.length > 0 || (live && r.kind === "gradle");
-  const showTasks = tasks.length > 0 || r.kind === "gradle";
-
-  const leftContent = v_flex().w_full().gap(8)
-    .when(showWorkers, el => el.child(renderWorkersSection(t, workers, live && r.kind === "gradle")))
-    .when(showTasks, el => el.child(renderTaskTreeSection(view, t, tasks)))
-    .when(!showWorkers && !showTasks, el => el.child(v_flex().w_full().flex_none().p(10).gap(5)
-      .rounded(9).bg(t.surface).border(1).border_color(t.border)
-      .child(div().text_size(10).font_semibold().text_color(t.dim).child("EXECUTION INFO"))
-      .child(div().font_family(monoFont()).text_size(11).text_color(t.foreground).child(`kind: ${r.kind || "shell"}`))
-      .when(Boolean(r.terminal), el2 => el2.child(div().font_family(monoFont()).text_size(11).text_color(t.muted).child(`terminal: ${r.terminal}`)))
-      .when(Boolean(r.jvmPid), el2 => el2.child(div().font_family(monoFont()).text_size(11).text_color(t.accent).child(`JVM PID: ${r.jvmPid}`)))));
+  const showMonitor = live || (tasks.length > 0 && view.vizSubTab === "tasks");
 
   return v_flex().flex_1().h_full().min_w(0).min_h(0).px(14).py(10).gap(10)
-    .child(renderBanner(t, r, data))
-    .child(h_flex().flex_1().w_full().min_h(0).gap(10)
-      .child(div().relative().w(340).h_full().flex_none()
-        .child(v_flex().id("viz-left-scroll").absolute().inset_0().pr(8)
-          .overflow_y_scrollbar().mode("hover").track_scroll(view.vizLeftScroll).child(leftContent)))
-      .child(div().relative().flex_1().h_full().min_w(0)
-        .child(v_flex().id("viz-right-scroll").absolute().inset_0().pr(10)
-          .overflow_y_scrollbar().mode("hover").track_scroll(view.vizRightScroll).child(renderRightDetails(view, t, r, data)))));
+    .child(renderBanner(view, t, r, data))
+    .child(showMonitor ? renderTaskMonitor(view, t, r, data) : renderResultView(view, t, r, data));
 }

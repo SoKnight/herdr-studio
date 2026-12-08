@@ -158,7 +158,7 @@ export function renderFileJumpDialog(view, t, cx) {
           .child(String(lineNum)))
         .child(div().flex_1().min_w(0).font_family(monoFont()).text_size(12)
           .text_color(isTarget ? t.foreground : t.muted)
-          .child(TextView.html(`fj-txt-${lineNum}`, `<span>${escHtml(rawLine || " ")}</span>`).selectable(true)))
+          .child(TextView.html(`fj-txt-${lineNum}`, `<span>${escHtml(rawLine || " ")}</span>`).selectable(true).scrollable(false)))
     );
     if (isTarget && fj.message) {
       const col = Number(fj.column) || 0;
@@ -203,8 +203,7 @@ export function renderFileJumpDialog(view, t, cx) {
     .when(!data.loading && Boolean(data.error), el => el.child(v_flex().flex_1().items_center().justify_center().px(20).gap(6)
       .child(div().text_size(12.5).font_medium().text_color(t.ansi1).child(data.error))
       .child(div().font_family(monoFont()).text_size(11).text_color(t.dim).child(`${fj.path}:${fj.line}`))))
-    .when(!data.loading && !data.error, el => el.child(div().relative().flex_1().w_full().min_h(0)
-      .child(v_flex().id("fj-code-scroll").absolute().inset_0().py(8).pr(10)
-        .overflow_y_scrollbar().mode("hover").track_scroll(view.jumpScroll)
-        .children(codeRows))));
+    .when(!data.loading && !data.error, el => el.child(v_flex().id("fj-code-scroll").flex_1().w_full().min_h(0).min_w(0).py(8).pr(10)
+      .overflow_y_scrollbar().mode("hover").track_scroll(view.jumpScroll)
+      .children(codeRows)));
 }

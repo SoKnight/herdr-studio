@@ -134,6 +134,7 @@ export default class StudioRunner extends View {
     this.selectedRunId = null;
     this.selectedTaskPath = null;
     this.taskFilter = "all";
+    this.vizSubTab = "result"; // "result" | "tasks"
     this.collapsedModules = new Set();
     this.inspectTab = "config"; // "config" | "visualize" | "logs"
     this.inspectData = null;
@@ -352,6 +353,7 @@ export default class StudioRunner extends View {
         if (primary?.runId) {
           this.selectedRunId = primary.runId;
           this.selectedTaskPath = null;
+          this.vizSubTab = "result";
           this.inspectData = null;
           this.inspectTab = "visualize";
           this.logText = "Starting configuration…";
@@ -434,8 +436,9 @@ export default class StudioRunner extends View {
   }
 
   scrollArea(id, handle, contentEl) {
-    return div().flex_1().min_h(0).w_full().relative()
-      .child(v_flex().id(id).absolute().inset_0().overflow_y_scrollbar().mode("hover").track_scroll(handle).child(contentEl));
+    return v_flex().id(id).flex_1().w_full().min_h(0).min_w(0)
+      .overflow_y_scrollbar().mode("hover").track_scroll(handle)
+      .child(contentEl);
   }
 
   syncLogEditor(text) {
@@ -567,6 +570,7 @@ export default class StudioRunner extends View {
           .on_click((_e, cx) => {
             if (this.selectedRunId !== r.runId) {
               this.selectedTaskPath = null;
+              this.vizSubTab = "result";
               this.inspectData = null;
             }
             this.selectedRunId = r.runId;
