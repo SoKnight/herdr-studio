@@ -313,6 +313,10 @@ args = ["--fast"]
             by_kind = {iss["kind"]: iss for iss in issues}
 
             self.assertEqual(by_kind["plugin"]["title"], "Plugin 'org.example.plugin:2.5' not found")
+            self.assertIn("Artifact: org.example:plugin:2.5", by_kind["plugin"]["detail"])
+            self.assertIn("Searched: Gradle Central", by_kind["plugin"]["detail"])
+            self.assertNotIn("Included Builds", by_kind["plugin"]["detail"])
+            self.assertNotIn("Gradle Core Plugins", by_kind["plugin"]["detail"])
             self.assertEqual(by_kind["plugin"]["ref"]["line"], 6)
             self.assertEqual(by_kind["plugin"]["ref"]["displayPath"], "build.gradle.kts")
             self.assertTrue(by_kind["plugin"]["ref"]["exists"])
@@ -338,6 +342,76 @@ args = ["--fast"]
             self.assertEqual(by_kind["jvm"]["ref"]["line"], 27)
             self.assertEqual(by_kind["jvm"]["ref"]["displayPath"], "src/main/kotlin/com/example/App.kt")
             self.assertTrue(by_kind["jvm"]["ref"]["exists"])
+
+    def test_parse_gradle_failure_essence_strips_boilerplate(self) -> None:
+        dep_raw = "\n".join([
+            "FAILURE: Build failed with an exception.",
+            "* What went wrong:",
+            "Execution failed for task ':app:compileClasspath'.",
+            "Could not resolve all files for configuration ':app:compileClasspath'.",
+            "> Could not find com.acme:missing:1.0.",
+            "  Searched in the following locations:",
+            "    - https://repo.maven.apache.org/maven2/com/acme/missing/1.0/missing-1.0.pom",
+            "    - file:/home/user/.m2/repository/com/acme/missing/1.0/missing-1.0.pom",
+            "  Required by:",
+            "      project :app",
+            "* Try:",
+            "> Run with --stacktrace",
+            "BUILD FAILED in 1s",
+        ])
+        # Note: if first line is Execution failed..., let's test the direct dependency block shape too:
+        dep_direct = "\n".join([
+            "FAILURE: Build failed with an exception.",
+            "* What went wrong:",
+            "Could not resolve all files for configuration ':app:compileClasspath'.",
+            "> Could not find com.acme:missing:1.0.",
+            "  Searched in the following locations:",
+            "    - https://repo.maven.apache.org/maven2/com/acme/missing/1.0/missing-1.0.pom",
+            "    - file:/home/user/.m2/repository/com/acme/missing/1.0/missing-1.0.pom",
+            "  Required by:",
+            "      project :app",
+            "* Try:",
+            "BUILD FAILED in 1s",
+        ])
+        p_dep = runner.parse_run_output(dep_direct)
+        dep_iss = p_dep["issues"][0]
+        self.assertEqual(dep_iss["kind"], "dependency")
+        self.assertEqual(dep_iss["title"], "Could not find com.acme:missing:1.0.")
+        self.assertIn("Configuration: :app:compileClasspath", dep_iss["detail"])
+        self.assertIn("Required by:", dep_iss["detail"])
+        self.assertNotIn("missing-1.0.pom", dep_iss["detail"])
+        self.assertTrue(p_dep["build"]["outcome"] == "failed" and len(dep_raw) > 0)
+
+        task_raw = "\n".join([
+            "FAILURE: Build failed with an exception.",
+            "* What went wrong:",
+            "Execution failed for task ':modules:core:compileKotlin'.",
+            "> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.GradleCompilerRunnerWithWorkers$GradleKotlinCompilerWorkAction",
+            "   > Compilation error. See log for more details",
+            "* Try:",
+            "BUILD FAILED in 2s",
+        ])
+        t_iss = runner.parse_run_output(task_raw)["issues"][0]
+        self.assertEqual(t_iss["kind"], "task")
+        self.assertEqual(t_iss["title"], "Task :modules:core:compileKotlin failed")
+        self.assertNotIn("A failure occurred while executing", t_iss["detail"])
+        self.assertIn("Compilation error. See log for more details", t_iss["detail"])
+
+        eval_raw = "\n".join([
+            "FAILURE: Build failed with an exception.",
+            "* Where:",
+            "Build file '/tmp/demo/build.gradle.kts' line: 12",
+            "* What went wrong:",
+            "A problem occurred evaluating root project 'demo'.",
+            "> Property 'fooToken' is missing from gradle.properties",
+            "* Try:",
+            "BUILD FAILED in 1s",
+        ])
+        e_iss = runner.parse_run_output(eval_raw)["issues"][0]
+        self.assertEqual(e_iss["kind"], "gradle")
+        self.assertEqual(e_iss["title"], "Property 'fooToken' is missing from gradle.properties")
+        self.assertIn("A problem occurred evaluating root project 'demo'.", e_iss["detail"])
+        self.assertEqual(e_iss["ref"]["line"], 12)
 
 
 if __name__ == "__main__":

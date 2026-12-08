@@ -1326,7 +1326,22 @@ JAVA_DIAG_RE = re.compile(r"^(.+?\.java):(\d+):\s+(error|warning):\s+(.+)$")
 JUNIT_FAILED_RE = re.compile(r"^([\w.$]+)\s+>\s+(.+?)\s+FAILED$")
 GRADLE_WHERE_RE = re.compile(r"^(?:Build file|Settings file|Script)\s+'([^']+)'\s+line:\s*(\d+)$")
 PLUGIN_MISSING_RE = re.compile(
-    r"Plugin\s+\[id:\s*'([^']+)'(?:,\s*version:\s*'([^']+)')?[^\]]*\]\s+was not found"
+    r"Plugin\s+\[id:\s*'([^']+)'(?:,\s*version:\s*'([^']+)')?(?:,\s*artifact:\s*'([^']+)')?[^\]]*\]\s+was not found"
+)
+PLUGIN_ARTIFACT_FALLBACK_RE = re.compile(r"could not resolve plugin artifact '([^']+)'")
+DEP_GENERIC_CONFIG_RE = re.compile(
+    r"Could not resolve all (?:files|dependencies|artifacts) for configuration '([^']+)'"
+)
+REPO_URL_SUFFIX_RE = re.compile(r"\s*\((?:https?|file):[^)]+\)\s*$")
+NET_ERR_MARKERS = (
+    "Could not GET",
+    "401",
+    "403",
+    "404",
+    "timed out",
+    "UnknownHostException",
+    "SSLHandshakeException",
+    "Connection refused",
 )
 TASK_FAILED_WHAT_RE = re.compile(r"^Execution failed for task '(:[^']+)'\.?$")
 JVM_EXCEPTION_RE = re.compile(
@@ -1529,6 +1544,151 @@ def _extract_gradle_progress_and_workers(lines: list[str]) -> tuple[dict, list[d
     return build, workers, last_prog_idx, last_outcome_idx
 
 
+def _clean_repo_label(raw_repo: str) -> str:
+    cleaned = REPO_URL_SUFFIX_RE.sub("", raw_repo.strip().lstrip("- ").strip()).strip()
+    if cleaned.lower() == "gradle central plugin repository":
+        return "Gradle Central"
+    return cleaned
+
+
+def _extract_gradle_failure_issue(
+    non_empty_what: list[str],
+    where_ref: dict | None,
+    issues: list[dict],
+    repo_dir: Path | None,
+    cwd_dir: Path | None,
+    file_index: dict[str, list[Path]],
+) -> tuple[str, str, str, str | None, str | None, dict | None] | None:
+    what_joined = "\n".join(non_empty_what)
+
+    def resolve_fallback_ref() -> dict | None:
+        if where_ref is not None:
+            return where_ref
+        im = INLINE_FILE_REF_RE.search(what_joined)
+        if im:
+            return _resolve_file_ref(
+                im.group(1),
+                int(im.group(2)),
+                int(im.group(3)) if im.group(3) else None,
+                repo_dir,
+                cwd_dir,
+                file_index=file_index,
+            )
+        return None
+
+    pm_miss = PLUGIN_MISSING_RE.search(what_joined)
+    if pm_miss:
+        pid = pm_miss.group(1)
+        ver = pm_miss.group(2)
+        artifact = pm_miss.group(3)
+        if not artifact:
+            af_m = PLUGIN_ARTIFACT_FALLBACK_RE.search(what_joined)
+            if af_m:
+                artifact = af_m.group(1)
+        title = f"Plugin '{pid}:{ver}' not found" if ver else f"Plugin '{pid}' not found"
+        details: list[str] = []
+        if artifact:
+            details.append(f"Artifact: {artifact}")
+        seen_net: set[str] = set()
+        for ln in non_empty_what:
+            clean_ln = ln.lstrip(">- ").strip()
+            if any(marker in clean_ln for marker in NET_ERR_MARKERS) and clean_ln not in seen_net:
+                seen_net.add(clean_ln)
+                details.append(clean_ln)
+                if len(seen_net) >= 2:
+                    break
+        repos: list[str] = []
+        in_repos = False
+        has_searched_hdr = any("Searched in the following repositories:" in ln for ln in non_empty_what)
+        for ln in non_empty_what:
+            s_ln = ln.strip()
+            if "Searched in the following repositories:" in s_ln:
+                in_repos = True
+                continue
+            if in_repos:
+                if s_ln.startswith("> ") or s_ln.startswith("Could not "):
+                    break
+                label = _clean_repo_label(s_ln)
+                if label and label not in repos:
+                    repos.append(label)
+            elif not has_searched_hdr and s_ln.startswith("- ") and not s_ln.startswith((
+                "- Gradle Core Plugins",
+                "- Included Builds",
+                "- Plugin Repositories",
+            )):
+                label = _clean_repo_label(s_ln)
+                if label and label not in repos:
+                    repos.append(label)
+        if repos:
+            details.append(f"Searched: {', '.join(repos)}")
+        return ("error", "plugin", title, "\n".join(details) if details else None, None, where_ref)
+
+    tf_m = TASK_FAILED_WHAT_RE.match(non_empty_what[0])
+    if tf_m:
+        tpath = tf_m.group(1)
+        has_specific = any(
+            iss["task"] == tpath and iss["kind"] in ("kotlin", "java", "test")
+            for iss in issues
+        )
+        if has_specific and where_ref is None:
+            return None
+        cleaned = [ln.lstrip("> ").strip() for ln in non_empty_what[1:] if ln.lstrip("> ").strip()]
+        filtered = [ln for ln in cleaned if not ln.startswith("A failure occurred while executing ")]
+        non_report = [ln for ln in filtered if not ln.startswith("See the report at:")]
+        final_lines = non_report or filtered or cleaned
+        if len(final_lines) >= 2 and final_lines[0].startswith(("Process '", "Execution failed for")):
+            final_lines = [*final_lines[1:], final_lines[0]]
+        return (
+            "error",
+            "task",
+            f"Task {tpath} failed",
+            "\n".join(final_lines[:5]) if final_lines else None,
+            tpath,
+            where_ref,
+        )
+
+    if "Could not resolve" in what_joined or "Could not find" in what_joined:
+        cleaned = [ln.lstrip("> ").strip() for ln in non_empty_what if ln.lstrip("> ").strip()]
+        title = next(
+            (ln for ln in cleaned if ("Could not find " in ln or "Could not resolve " in ln) and not DEP_GENERIC_CONFIG_RE.search(ln)),
+            None,
+        )
+        if title is None:
+            title = next(
+                (ln for ln in cleaned if "Could not find" in ln or "Could not resolve" in ln),
+                cleaned[0],
+            )
+        details = []
+        for ln in cleaned:
+            cfg_m = DEP_GENERIC_CONFIG_RE.search(ln)
+            if cfg_m and ln != title:
+                cfg_line = f"Configuration: {cfg_m.group(1)}"
+                if cfg_line not in details:
+                    details.append(cfg_line)
+        for ln in cleaned:
+            if ln == title or DEP_GENERIC_CONFIG_RE.search(ln):
+                continue
+            if ln.startswith(("- http://", "- https://", "- file:", "http://", "https://", "Searched in the following locations:")):
+                continue
+            if ln.startswith("Required by:") or any(marker in ln for marker in NET_ERR_MARKERS):
+                if ln not in details:
+                    details.append(ln)
+        return ("error", "dependency", title, "\n".join(details[:5]) if details else None, None, resolve_fallback_ref())
+
+    head = non_empty_what[0].lstrip("> ").strip()
+    rest = [
+        ln.lstrip("> ").strip()
+        for ln in non_empty_what[1:]
+        if ln.lstrip("> ").strip() and not ln.lstrip("> ").strip().startswith("A failure occurred while executing ")
+    ]
+    if head.startswith(("A problem occurred evaluating", "A problem occurred configuring")) and rest:
+        promoted = rest[-1]
+        detail_parts = [head, *[ln for ln in rest[:-1] if ln != promoted]]
+        return ("error", "gradle", promoted, "\n".join(detail_parts[:4]) if detail_parts else None, None, resolve_fallback_ref())
+
+    return ("error", "gradle", head, "\n".join(rest[:4]) if rest else None, None, resolve_fallback_ref())
+
+
 def parse_run_output(
     raw_text: str,
     repo_dir: Path | None = None,
@@ -1729,57 +1889,16 @@ def parse_run_output(
 
             non_empty_what = [ln.strip() for ln in what_lines if ln.strip()]
             if non_empty_what:
-                what_joined = "\n".join(non_empty_what)
-                pm_miss = PLUGIN_MISSING_RE.search(what_joined)
-                tf_m = TASK_FAILED_WHAT_RE.match(non_empty_what[0])
-                if pm_miss:
-                    pid = pm_miss.group(1)
-                    ver = pm_miss.group(2)
-                    title = f"Plugin '{pid}:{ver}' not found" if ver else f"Plugin '{pid}' not found"
-                    detail_lines = [ln for ln in non_empty_what[1:] if not ln.startswith("- Gradle Core Plugins")][:5]
-                    add_issue("error", "plugin", title, "\n".join(detail_lines) if detail_lines else None, None, where_ref)
-                elif tf_m:
-                    tpath = tf_m.group(1)
-                    reason_lines = [ln.lstrip("> ").strip() for ln in non_empty_what[1:]][:5]
-                    has_specific = any(
-                        iss["task"] == tpath and iss["kind"] in ("kotlin", "java", "test")
-                        for iss in issues
-                    )
-                    if not has_specific or where_ref is not None:
-                        add_issue(
-                            "error",
-                            "task",
-                            f"Task {tpath} failed",
-                            "\n".join(reason_lines) if reason_lines else None,
-                            tpath,
-                            where_ref,
-                        )
-                elif "Could not resolve" in what_joined or "Could not find" in what_joined:
-                    head_dep = next(
-                        (ln.lstrip("> ").strip() for ln in non_empty_what if "Could not resolve" in ln or "Could not find" in ln),
-                        non_empty_what[0].lstrip("> ").strip(),
-                    )
-                    rest_dep = [ln.lstrip("> ").strip() for ln in non_empty_what if ln.lstrip("> ").strip() != head_dep][:4]
-                    inline_ref = where_ref
-                    if inline_ref is None:
-                        im = INLINE_FILE_REF_RE.search(what_joined)
-                        if im:
-                            inline_ref = _resolve_file_ref(im.group(1), int(im.group(2)), int(im.group(3)) if im.group(3) else None, repo_dir, cwd_dir, file_index=file_index)
-                    add_issue("error", "dependency", head_dep, "\n".join(rest_dep) if rest_dep else None, None, inline_ref)
-                else:
-                    inline_ref = where_ref
-                    if inline_ref is None:
-                        im = INLINE_FILE_REF_RE.search(what_joined)
-                        if im:
-                            inline_ref = _resolve_file_ref(im.group(1), int(im.group(2)), int(im.group(3)) if im.group(3) else None, repo_dir, cwd_dir, file_index=file_index)
-                    add_issue(
-                        "error",
-                        "gradle",
-                        non_empty_what[0].lstrip("> ").strip(),
-                        "\n".join(ln.lstrip("> ").strip() for ln in non_empty_what[1:6]),
-                        None,
-                        inline_ref,
-                    )
+                parsed_failure = _extract_gradle_failure_issue(
+                    non_empty_what,
+                    where_ref,
+                    issues,
+                    repo_dir,
+                    cwd_dir,
+                    file_index,
+                )
+                if parsed_failure is not None:
+                    add_issue(*parsed_failure)
             i = j
             continue
 
