@@ -4,6 +4,7 @@ import { ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { checking, exec, focused, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder, window } from "herdr";
 
 const EDITOR_TABS_KEY = "studio.editor.tabs";
+const EDITOR_META_KEY = "studio.editor.meta";
 const FILES_TREE_STORAGE = "studio_files.tree_state";
 const FILES_SPACE_CWD_STORAGE = "studio_files.space_cwd";
 const MAX_SAVED_ROOTS = 30;
@@ -81,6 +82,16 @@ const locKey = () => JSON.stringify(location());
 function openFileInEditor(fullPath, on) {
   const space = spaces().find(s => s.active);
   if (!space || !fullPath) return;
+
+  const meta = shared(EDITOR_META_KEY) ?? {};
+  const byMeta = space.tabs.find(t => {
+    const m = meta[t.id];
+    return m && m.path === fullPath && (m.on ?? null) === (on ?? null);
+  });
+  if (byMeta) {
+    run("tab.select", { id: byMeta.id });
+    return;
+  }
 
   const existingIds = new Set(space.tabs.map(t => t.id));
   const key = `${on ?? ""}::${fullPath}`;

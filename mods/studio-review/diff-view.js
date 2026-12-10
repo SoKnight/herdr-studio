@@ -95,6 +95,10 @@ export class DiffView {
 
     if (checking()) return;
     this.claim();
+    cx.spawn(async cx2 => {
+      await cx2.sleep(40);
+      if (!this.closed) this.claim();
+    });
     this.load(cx, true);
     cx.timer.every(POLL_MS, cx => {
       if (this.closed) return;
@@ -124,11 +128,20 @@ export class DiffView {
     if (this.pinned || !this.space) return;
     const all = shared(VIEW_KEY) ?? {};
     const entry = all[this.space];
-    if (!entry || entry.tab) return;
+    if (!entry) return;
+    const sp = spaces().find(s => s.id === this.space);
+    if (entry.tab && sp?.tabs.some(t => t.id === entry.tab)) return;
+
     const f = focused();
     const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-    if (pane?.mod === "studio-review") {
+    if (pane?.mod === "studio-review" && sp?.tabs.some(t => t.id === pane.tab && t.name === "Review")) {
       setShared(VIEW_KEY, { ...all, [this.space]: { ...entry, tab: pane.tab } });
+      return;
+    }
+    const reviewTabs = new Set(panes().filter(p => p.mod === "studio-review").map(p => p.tab));
+    const match = sp?.tabs.find(t => reviewTabs.has(t.id) && t.name === "Review");
+    if (match) {
+      setShared(VIEW_KEY, { ...all, [this.space]: { ...entry, tab: match.id } });
     }
   }
 

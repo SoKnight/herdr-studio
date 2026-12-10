@@ -4,6 +4,7 @@ import { basename } from "./io.js";
 
 export const EDITOR_MOD = "studio-editor";
 export const EDITOR_TABS_KEY = "studio.editor.tabs"; // { [spaceId]: { [fileKey]: tabId } }
+const EDITOR_META_KEY = "studio.editor.meta";
 
 const tabIds = spaceId => new Set(spaces().find(s => s.id === spaceId)?.tabs.map(t => t.id) ?? []);
 
@@ -15,6 +16,16 @@ export function openFileInEditorTab({ path, on = null, repo = null, line = null 
   if (!path) return null;
   const space = spaces().find(s => s.active);
   if (!space) return null;
+
+  const meta = shared(EDITOR_META_KEY) ?? {};
+  const byMeta = space.tabs.find(t => {
+    const m = meta[t.id];
+    return m && m.path === path && (m.on ?? null) === (on ?? null);
+  });
+  if (byMeta) {
+    run("tab.select", { id: byMeta.id });
+    return byMeta.id;
+  }
 
   const key = fileTabKey(path, on);
   const existingTabs = tabIds(space.id);

@@ -1,12 +1,37 @@
 // Review tab management (reusable preview diff and pinned file/multibuffer tabs)
-import { exec, notify, run, setShared, shared, spaces } from "herdr";
+import { exec, notify, panes, run, setShared, shared, spaces } from "herdr";
 import { basename } from "./git.js";
 
 export const MOD = "studio-review";
 export const VIEW_KEY = "studio.review.view"; // { [spaceId]: { tab, view, at } }
 const EDITOR_TABS_KEY = "studio.editor.tabs";
+const EDITOR_META_KEY = "studio.editor.meta";
+let lastReviewCreateAt = 0;
 
 const tabIds = spaceId => new Set(spaces().find(s => s.id === spaceId)?.tabs.map(t => t.id) ?? []);
+
+function findExistingEditorTab(space, fullPath, on) {
+  const meta = shared(EDITOR_META_KEY) ?? {};
+  const byMeta = space.tabs.find(t => {
+    const m = meta[t.id];
+    return m && m.path === fullPath && (m.on ?? null) === (on ?? null);
+  });
+  if (byMeta) return byMeta.id;
+
+  const key = `${on ?? ""}::${fullPath}`;
+  const all = shared(EDITOR_TABS_KEY) ?? {};
+  const tid = all[space.id]?.[key];
+  if (tid && space.tabs.some(t => t.id === tid)) return tid;
+  return null;
+}
+
+function findExistingPreviewReviewTab(space, entryTabId) {
+  const ids = new Set(space.tabs.map(t => t.id));
+  if (entryTabId && ids.has(entryTabId)) return entryTabId;
+  const reviewPaneTabs = new Set(panes().filter(p => p.mod === MOD).map(p => p.tab));
+  const match = space.tabs.find(t => reviewPaneTabs.has(t.id) && t.name === "Review");
+  return match?.id ?? null;
+}
 
 export function openFileInEditor(repo, relPath, line = null) {
   if (!repo?.root || !relPath) return null;
@@ -15,20 +40,18 @@ export function openFileInEditor(repo, relPath, line = null) {
 
   const fullPath = `${repo.root.replace(/\/+$/, "")}/${String(relPath).replace(/^\/+/, "")}`;
   const on = repo.on ?? null;
+  const existingId = findExistingEditorTab(space, fullPath, on);
+  if (existingId) {
+    run("tab.select", { id: existingId });
+    return existingId;
+  }
+
   const key = `${on ?? ""}::${fullPath}`;
   const existing = tabIds(space.id);
   const all = { ...(shared(EDITOR_TABS_KEY) ?? {}) };
   const map = { ...(all[space.id] ?? {}) };
-
   for (const [k, tid] of Object.entries(map)) {
     if (!existing.has(tid)) delete map[k];
-  }
-
-  if (map[key] && existing.has(map[key])) {
-    all[space.id] = map;
-    setShared(EDITOR_TABS_KEY, all);
-    run("tab.select", { id: map[key] });
-    return map[key];
   }
 
   const before = tabIds(space.id);
@@ -101,15 +124,20 @@ export function openReview(view, { pinned = false } = {}) {
 
   const all = { ...(shared(VIEW_KEY) ?? {}) };
   const entry = all[space.id];
-  const exists = entry?.tab && tabIds(space.id).has(entry.tab);
+  const existingTabId = findExistingPreviewReviewTab(space, entry?.tab);
 
-  all[space.id] = { tab: exists ? entry.tab : null, view, at: Date.now() };
+  all[space.id] = { tab: existingTabId, view, at: Date.now() };
   setShared(VIEW_KEY, all);
 
-  if (exists) {
-    run("tab.select", { id: entry.tab });
-    return entry.tab;
+  if (existingTabId) {
+    run("tab.select", { id: existingTabId });
+    return existingTabId;
   }
+
+  // Guard against rapid clicks creating multiple Review tabs before async tab.new completes
+  const now = Date.now();
+  if (now - lastReviewCreateAt < 600) return null;
+  lastReviewCreateAt = now;
 
   const before = tabIds(space.id);
   run("tab.new", {
