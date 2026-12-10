@@ -534,7 +534,7 @@ export class DiffView {
     const gutterBar = block.diffKind === "added" ? t.ansi2
       : block.diffKind === "deleted" ? t.ansi1
       : block.diffKind === "edited" ? t.ansi3
-      : "transparent";
+      : "#00000000";
     const numColor = block.diffKind === "added" ? t.ansi2
       : block.diffKind === "deleted" ? t.ansi1
       : block.diffKind === "edited" ? t.ansi3
@@ -618,7 +618,7 @@ export class DiffView {
       : isAdd ? (t.ansi2 + "2c")
       : isDel ? (t.ansi1 + "2c")
       : "transparent";
-    const gutterBar = selected ? t.accent : isAdd ? t.ansi2 : isDel ? t.ansi1 : "transparent";
+    const gutterBar = selected ? t.accent : isAdd ? t.ansi2 : isDel ? t.ansi1 : "#00000000";
     const numColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
 
     const lineComments = lineNum ? repoComments.filter(c => c.file === file.path && c.side === side && c.endLine === lineNum) : [];

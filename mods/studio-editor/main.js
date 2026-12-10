@@ -923,7 +923,7 @@ export default class StudioEditor extends View {
         const isAdd = row.kind === "+";
         const isDel = row.kind === "-";
         const gutterBg = isAdd ? (t.ansi2 + "2c") : isDel ? (t.ansi1 + "2c") : t.chrome;
-        const gutterBar = isAdd ? t.ansi2 : isDel ? t.ansi1 : "transparent";
+        const gutterBar = isAdd ? t.ansi2 : isDel ? t.ansi1 : "#00000000";
         const numColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
         const rowBg = isAdd ? (t.ansi2 + "18") : isDel ? (t.ansi1 + "1c") : "transparent";
         const sign = isAdd ? "+" : isDel ? "−" : " ";
