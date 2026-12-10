@@ -754,10 +754,34 @@ def normalize_agent_id(raw: str) -> str:
     return val
 
 
+def _to_sentence_case_if_title_cased(s: str) -> str:
+    """Convert auto-generated Title Case ('Странная Дата В Телеграм') to natural sentence case."""
+    words = s.split(" ")
+    if len(words) < 2:
+        return s
+    alpha_words = [w for w in words if any(ch.isalpha() for ch in w)]
+    if len(alpha_words) < 2:
+        return s
+    titled = sum(1 for w in alpha_words if w[0].isupper() and (len(w) == 1 or w[1:].islower()))
+    if titled / len(alpha_words) < 0.7:
+        return s
+    out = []
+    for idx, w in enumerate(words):
+        if idx == 0:
+            out.append(w[0].upper() + w[1:].lower() if (w[0].isupper() and w[1:].islower()) else w)
+        elif w[0].isupper() and (len(w) == 1 or w[1:].islower()):
+            out.append(w.lower())
+        else:
+            # Preserve acronyms (API, VPN, UI) and CamelCase (macOS, GitHub)
+            out.append(w)
+    return " ".join(out)
+
+
 def _clean_chat_title(raw: str, max_len: int = 72) -> str:
     s = re.sub(r"\s+", " ", str(raw or "")).strip()
     if not s:
         return ""
+    s = _to_sentence_case_if_title_cased(s)
     return s[: max_len - 1].rstrip() + "…" if len(s) > max_len else s
 
 
