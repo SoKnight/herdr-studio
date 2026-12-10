@@ -6,6 +6,7 @@ import { checking, focused, home, nextCommand, notify, panes, props, setShared, 
 import { detectLanguage, editorSyntaxColors, stripJsonc } from "./lang.js";
 import { basename, dirname, lineColAt, loadFileText, offsetForLine, saveFileText } from "./io.js";
 import { computeSmartBackspace, computeSmartEnter, computeSmartHome, computeSmartIndentStep } from "./smart-keys.js";
+import { loadFileGitDiff } from "./git.js";
 
 const EDITOR_META_KEY = "studio.editor.meta";
 const EDITOR_CMD_KEY = "studio.editor.cmd";
@@ -117,6 +118,8 @@ export default class StudioEditor extends View {
 
     this.savedText = "";
     this.lastText = "";
+    this.gitDiff = null;
+    this.diffMode = false;
     this.lineCount = 1;
     this.cursor = { line: 1, col: 1 };
     this.scrollY = Number(savedView?.scrollY) || 0;
@@ -315,6 +318,10 @@ export default class StudioEditor extends View {
       langLabel: this.lang.label,
       preview: this.preview,
       softWrap: this.softWrap,
+      gitStatus: this.gitDiff?.status ?? null,
+      gitAdd: this.gitDiff?.add ?? 0,
+      gitDel: this.gitDiff?.del ?? 0,
+      diffMode: Boolean(this.diffMode),
     };
     const cur = prev[this.tabId];
     if (cur && JSON.stringify(cur) === JSON.stringify(nextEntry)) return;
@@ -611,7 +618,8 @@ export default class StudioEditor extends View {
           return;
         }
         this.applyLoadedText(text, firstLoad, cx2);
-        if (firstLoad && !this.preview) this.editor?.focus();
+        if (firstLoad && !this.preview && !this.diffMode) this.editor?.focus();
+        this.refreshGitDiff(cx2);
       } catch (e) {
         if (!this.closed) this.error = String(e?.message ?? e);
       } finally {
@@ -663,6 +671,7 @@ export default class StudioEditor extends View {
         this.externalChanged = false;
         this.saveConflict = false;
         this.statusNote = "Saved";
+        this.refreshGitDiff(cx2);
       } catch (e) {
         if (this.closed) return;
         const msg = String(e?.message ?? e);
@@ -729,10 +738,58 @@ export default class StudioEditor extends View {
     }
   }
 
+  refreshGitDiff(cx) {
+    if (checking() || this.closed || !this.path) return;
+    const targetPath = this.path;
+    const targetOn = this.on;
+    cx.spawn(async cx2 => {
+      try {
+        const diff = await loadFileGitDiff(targetPath, targetOn);
+        if (this.closed || this.path !== targetPath) return;
+        this.gitDiff = diff;
+        if (this.diffMode && (!diff || diff.status === "clean")) {
+          this.diffMode = false;
+        }
+        this.publishMeta();
+        cx2.notify();
+      } catch {}
+    });
+  }
+
+  toggleDiff(cx) {
+    this.diffMode = !this.diffMode;
+    if (this.diffMode) {
+      this.preview = false;
+      this.refreshGitDiff(cx);
+    } else {
+      this.editor?.focus();
+    }
+    this.publishMeta();
+    cx.notify();
+  }
+
+  jumpToLineFromDiff(lineNum, cx) {
+    this.diffMode = false;
+    this.publishMeta();
+    if (this.editor && lineNum > 0) {
+      const text = this.editor.value();
+      const off = offsetForLine(text, lineNum);
+      this.savedSel = { start: off, end: off };
+      this.cursor = lineColAt(text, off);
+      this.anchorLine = lineNum;
+      this.editor.focus();
+      this.scheduleRestorePosition(cx, text, false);
+    } else {
+      this.editor?.focus();
+    }
+    cx.notify();
+  }
+
   setPreview(on, cx) {
     if (this.lang.syntaxId !== "markdown") return;
-    if (this.preview === on) return;
+    if (this.preview === on && !this.diffMode) return;
     if (this.preview) this.capturePreviewScroll();
+    this.diffMode = false;
     if (on && this.editor) {
       this.previewText = this.editor.value();
       this.previewBlocks = splitMarkdownBlocks(this.previewText);
@@ -780,6 +837,7 @@ export default class StudioEditor extends View {
       case "json-compact": this.formatJson(false, cx); break;
       case "preview-on": this.setPreview(true, cx); break;
       case "preview-off": this.setPreview(false, cx); break;
+      case "toggle-diff": this.toggleDiff(cx); break;
     }
   }
 
@@ -835,9 +893,65 @@ export default class StudioEditor extends View {
     } catch {}
   }
 
+  renderGitDiffView(t, s) {
+    const mono = s.font_family ?? "JetBrains Mono";
+    const fontSize = Math.max(11.5, (s.font_size ?? 14) - 1.5);
+    const diff = this.gitDiff;
+    const isUntracked = diff?.status === "untracked";
+    const rows = isUntracked
+      ? (this.editor?.value() ?? this.savedText ?? "").split("\n").map((line, i) => ({
+          kind: "+", oldLine: null, newLine: i + 1, text: line,
+        }))
+      : (diff?.rows ?? []);
+
+    return v_flex()
+      .id("ed-git-diff")
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .overflow_y_scroll()
+      .bg(t.background)
+      .py(6)
+      .when(!rows.length, el => el.child(
+        div().p(16).text_size(12.5).text_color(t.dim).child("No uncommitted Git changes in this file")
+      ))
+      .children(rows.map((row, i) => {
+        if (row.kind === "hunk") {
+          return div().id(`ed-dh-${i}`).w_full().flex_none().px(14).py(3).my(2)
+            .bg(t.raised).font_family(mono).text_size(11).text_color(t.dim).child(row.text);
+        }
+        const rowBg = row.kind === "+" ? (t.ansi2 + "18") : row.kind === "-" ? (t.ansi1 + "18") : "transparent";
+        const sign = row.kind === "+" ? "+" : row.kind === "-" ? "−" : " ";
+        const signColor = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+        const textColor = row.kind === "+" ? t.foreground : row.kind === "-" ? t.muted : t.muted;
+        const targetLine = row.newLine ?? row.oldLine ?? 1;
+        return h_flex()
+          .id(`ed-dr-${i}`)
+          .w_full()
+          .min_h(20)
+          .px(8)
+          .gap(6)
+          .flex_none()
+          .items_center()
+          .cursor_pointer()
+          .when(rowBg !== "transparent", e => e.bg(rowBg))
+          .hover(st => st.bg(t.hover))
+          .tooltip(`Click to edit at line ${targetLine}`)
+          .on_click((_e, cx2) => this.jumpToLineFromDiff(targetLine, cx2))
+          .child(div().w(38).flex_none().text_right().font_family(mono).text_size(11).text_color(t.dim)
+            .child(row.oldLine != null ? String(row.oldLine) : ""))
+          .child(div().w(38).flex_none().text_right().font_family(mono).text_size(11).text_color(t.dim)
+            .child(row.newLine != null ? String(row.newLine) : ""))
+          .child(div().w(14).flex_none().text_center().font_family(mono).text_size(12).text_color(signColor).child(sign))
+          .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().font_family(mono).text_size(fontSize).line_height("20px")
+            .text_color(textColor).child(row.text || " "));
+      }));
+  }
+
   render() {
     const t = theme();
     const s = settings();
+    const hasGitDiff = Boolean(this.gitDiff && (this.gitDiff.add > 0 || this.gitDiff.del > 0 || this.gitDiff.status === "untracked"));
 
     return v_flex()
       .id("studio-editor-root")
@@ -847,11 +961,12 @@ export default class StudioEditor extends View {
       .text_color(t.foreground)
       .on_key_down((e, cx2) => this.handleKeyDown(e, cx2))
       .on_key_up((e, cx2) => this.handleKeyUp(e, cx2))
-      // Editor or Markdown GFM Preview surface
+      // Editor, Git Diff, or Markdown GFM Preview surface
       .when(Boolean(this.error), el => el.child(v_flex().flex_1().min_h(0).items_center().justify_center().p(20).gap(8)
         .child(div().text_size(13).font_medium().text_color(t.ansi1).child(this.error))
         .child(div().text_size(11.5).text_color(t.dim).child(this.path))))
-      .when(!this.error && this.preview && this.lang.syntaxId === "markdown", el => el.child(
+      .when(!this.error && this.diffMode, el => el.child(this.renderGitDiffView(t, s)))
+      .when(!this.error && !this.diffMode && this.preview && this.lang.syntaxId === "markdown", el => el.child(
         v_flex()
           .id("ed-md-preview")
           .flex_1()
@@ -873,7 +988,7 @@ export default class StudioEditor extends View {
               .child(TextView.markdown(`ed-md-v-${i}`, blk).selectable(true).scrollable(false))
           ))
       ))
-      .when(!this.error && !this.preview && Boolean(this.editor), el => {
+      .when(!this.error && !this.diffMode && !this.preview && Boolean(this.editor), el => {
         const fontSize = s.font_size ?? 14;
         const digits = Math.max(3, String(Math.max(1, this.lineCount)).length);
         const extraDigits = Math.max(0, digits - 3);
@@ -950,6 +1065,17 @@ export default class StudioEditor extends View {
       .child(h_flex().h(24).flex_none().px(12).gap(12).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
         .child(div().text_color(this.dirty ? t.ansi3 : this.statusNote === "Saved" ? t.ansi2 : t.dim)
           .child(this.loading ? "Loading…" : this.statusNote || (this.dirty ? "Modified · Ctrl+S to save" : "Saved")))
+        .when(hasGitDiff, el => el.child(
+          h_flex().id("ed-git-stat").px(6).h(17).gap(5).items_center().rounded(4).cursor_pointer()
+            .when(this.diffMode, e => e.bg(t.selected).border(1).border_color(t.border))
+            .when(!this.diffMode, e => e.hover(st => st.bg(t.hover)))
+            .tooltip(this.diffMode ? "Back to editor" : "Show Git diff for this file")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx2) => this.toggleDiff(cx2))
+            .when(this.gitDiff?.status === "untracked", e => e.child(div().text_color(t.ansi2).child("Untracked")))
+            .when(this.gitDiff?.status !== "untracked" && this.gitDiff?.add > 0, e => e.child(div().text_color(t.ansi2).child(`+${this.gitDiff.add}`)))
+            .when(this.gitDiff?.status !== "untracked" && this.gitDiff?.del > 0, e => e.child(div().text_color(t.ansi1).child(`−${this.gitDiff.del}`)))
+        ))
         .child(div().flex_1())
         .when(!this.preview, el => el.child(div().child(`Ln ${this.cursor.line}, Col ${this.cursor.col}`)))
         .child(div().child(`${this.lineCount} lines`))

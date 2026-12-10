@@ -77,6 +77,8 @@ export default class StudioPane extends View {
     const dirPath = meta?.dir || "";
     const isJson = meta?.syntaxId === "json";
     const isMd = meta?.syntaxId === "markdown";
+    const hasDiff = Boolean((meta?.gitAdd ?? 0) > 0 || (meta?.gitDel ?? 0) > 0 || meta?.gitStatus === "untracked");
+    const diffOn = Boolean(meta?.diffMode);
 
     const toolBtn = (id, iconName, label, active, tip, action, accent = false) => h_flex()
       .id(id).h(21).px(label ? 7 : 5).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
@@ -112,6 +114,19 @@ export default class StudioPane extends View {
         .child(div().px(5).h(19).flex().items_center().rounded(4).bg(t.ansi3 + "22").border(1).border_color(t.ansi3 + "66")
           .text_size(10.5).text_color(t.ansi3).child("Changed on disk"))
         .when(Boolean(meta?.saveConflict), e => e.child(toolBtn(`ed-fs-${pane}`, "save", "Force Save", false, "Overwrite external changes", "force-save", true)))))
+      .when(hasDiff, el => el.child(
+        h_flex().id(`ed-diff-${pane}`).h(21).px(7).gap(5).flex_none().items_center().rounded(5).cursor_pointer()
+          .text_size(10.5)
+          .when(diffOn, e => e.bg(t.selected).border(1).border_color(t.accent + "88").text_color(t.foreground).font_medium())
+          .when(!diffOn, e => e.bg(t.raised).border(1).border_color(t.border).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip(diffOn ? "Return to code editor" : "Show Git diff for this file")
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { cx.stop_propagation(); dispatchEditorCmd(p.tab, "toggle-diff"); })
+          .child("Diff")
+          .when(meta?.gitStatus === "untracked", e => e.child(div().text_color(t.ansi2).child("new")))
+          .when(meta?.gitStatus !== "untracked" && (meta?.gitAdd ?? 0) > 0, e => e.child(div().text_color(t.ansi2).child(`+${meta.gitAdd}`)))
+          .when(meta?.gitStatus !== "untracked" && (meta?.gitDel ?? 0) > 0, e => e.child(div().text_color(t.ansi1).child(`−${meta.gitDel}`)))
+      ))
       .when(isJson, el => el.child(h_flex().gap(3).flex_none().items_center()
         .child(toolBtn(`ed-jp-${pane}`, "", "Pretty", false, "Pretty-print JSON", "json-pretty"))
         .child(toolBtn(`ed-jc-${pane}`, "", "Minify", false, "Compact single-line JSON", "json-compact"))))
