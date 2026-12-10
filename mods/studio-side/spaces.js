@@ -3,9 +3,39 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { agents, spaces, machines, panes, run, openOverlay, exec, hc, setAgentOrder, settings, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+
+const monoFont = () => settings().font_family ?? "JetBrains Mono";
+const stop = (_e, cx) => cx.stop_propagation();
+const AGENT_RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+const cleanTitle = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+
+function fmtTokensShort(n) {
+  if (!n || n <= 0) return "";
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+function fmtWarmShort(sec) {
+  if (sec === null || sec === undefined) return "";
+  const m = Math.max(0, Math.floor(sec / 60));
+  return m < 1 ? "<1m" : `${m}m`;
+}
+
+function agentDisplayName(a, tabsById, sess) {
+  if (sess?.chatTitle) return sess.chatTitle;
+  const tab = tabsById.get(a.tab);
+  const prog = a.program?.name || a.app || "Agent";
+  const live = cleanTitle(a.title);
+  const isPath = /^[~/]|^[A-Za-z]:\\/.test((a.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== a.address && live !== prog && !isPath && !live.includes("@") && live.toLowerCase() !== a.program?.key;
+  if (telling) return live;
+  if (tab && tab.named && tab.name !== prog && !/^\d+$/.test(tab.name)) return tab.name;
+  return sess?.model || prog;
+}
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -95,6 +125,7 @@ function glyph(status) {
 }
 
 function tone(t, status) {
+  if (status === "blocked") return t.ansi1;
   return t[status] ?? t.unknown;
 }
 
@@ -129,6 +160,10 @@ export class SpaceList {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
+    try { this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("studio_side.spaces_folded") ?? "[]")); } catch { this.foldedSpaces = new Set(); }
+    this.agentsBySpace = new Map();
+    this.sessionsByPane = new Map();
+    this.tabsById = new Map();
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
@@ -523,22 +558,119 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
+  toggleSpaceFold(spaceId, cx) {
+    if (this.foldedSpaces.has(spaceId)) this.foldedSpaces.delete(spaceId);
+    else this.foldedSpaces.add(spaceId);
+    this.save("studio_side.spaces_folded", [...this.foldedSpaces]);
+    cx.notify();
+  }
+
+  agentStatusDot(a, t) {
+    const slot = h_flex().w(14).flex_none().items_center().justify_center();
+    if (a.status === "blocked") return slot.child(div().size(8).rounded_full().bg(t.ansi1));
+    if (a.status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(12.5).text_color(t.working).spin(900));
+    if (a.status === "done") return slot.child(div().size(7.5).rounded_full().bg(t.done));
+    return slot.child(div().size(6.5).rounded_full().border(1.5).border_color(t.dim));
+  }
+
+  renderAgentChild(a, t) {
+    const sess = this.sessionsByPane.get(a.address);
+    const label = agentDisplayName(a, this.tabsById, sess);
+    const pct = sess?.contextPct !== null && sess?.contextPct !== undefined ? Math.round(sess.contextPct) : null;
+    const ctxColor = pct !== null ? (pct >= 85 ? t.ansi1 : pct >= 65 ? t.ansi3 : t.accent) : t.dim;
+    const tok = fmtTokensShort(sess?.contextTokens);
+    const hasCache = sess?.cacheHitPct !== null && sess?.cacheHitPct !== undefined;
+    const cacheColor = sess?.cacheBand === "high" ? t.ansi2 : sess?.cacheBand === "mid" ? t.ansi3 : t.dim;
+    const warmStr = sess?.cacheWarm && sess?.cacheTtlSec != null ? ` ${fmtWarmShort(sess.cacheTtlSec)}` : "";
+    const iconEl = a.program?.icon
+      ? (a.program.tint ? svg(a.program.icon).size(14).flex_none().text_color(t.foreground) : image(a.program.icon).size(14).flex_none())
+      : div().size(14).flex_none();
+
+    const blocked = a.status === "blocked";
+    const focused = Boolean(a.focused);
+
+    return v_flex()
+      .id(`sp-ag-${a.address}`)
+      .w_full()
+      .flex_none()
+      .px(9)
+      .py(7)
+      .gap(6)
+      .rounded(8)
+      .cursor_pointer()
+      .tooltip(label)
+      .border(1)
+      .when(blocked, el => el.bg(t.ansi1 + "1a").border_color(t.ansi1 + "99"))
+      .when(!blocked && focused, el => el.bg(t.selected).border_color(t.accent + "55"))
+      .when(!blocked && !focused, el => el.bg(t.surface).border_color(t.border).hover(s => s.bg(t.hover).border_color(t.accent + "33")))
+      .on_mouse_down("left", stop)
+      .on_click((_e, cx) => { cx.stop_propagation(); run("agent.focus", { terminal: a.address }); })
+      // Line 1: icon + full-width chat title + status dot aligned to right edge
+      .child(h_flex().w_full().gap(7).items_center()
+        .child(iconEl)
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium()
+          .text_color(focused || blocked ? t.foreground : t.muted)
+          .child(label))
+        .child(this.agentStatusDot(a, t)))
+      // Line 2: balanced full-width metrics footer (bar stretches left, stats + cache/status aligned right)
+      .when(Boolean(blocked || (sess && (pct !== null || hasCache))), el => el.child(h_flex().w_full().gap(8).items_center()
+        .when(pct !== null, e2 => e2.child(div().flex_1().h(3.5).rounded(2).bg(ctxColor + "26").overflow_hidden()
+          .child(div().h_full().w(`${Math.max(0, Math.min(100, pct))}%`).rounded(2).bg(ctxColor))))
+        .when(pct === null, e2 => e2.child(div().flex_1()))
+        .when(pct !== null, e2 => e2.child(div().flex_none().font_family(monoFont()).text_size(11).text_color(t.muted)
+          .child(tok ? `${pct}% · ${tok}` : `${pct}%`)))
+        .when(blocked, e2 => e2.child(div().flex_none().text_size(10.5).font_bold().text_color(t.ansi1).child("Needs you")))
+        .when(!blocked && hasCache, e2 => e2.child(div().flex_none().font_family(monoFont()).text_size(11).text_color(cacheColor)
+          .child(`⚡${Math.round(sess.cacheHitPct)}%${warmStr}`)))));
+  }
+
   row({ w, i, g, tree }, t, fill, fromIndex, sp) {
     const on = w.active;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
+    const childAgents = this.agentsBySpace.get(w.id) ?? [];
+    const hasAgents = childAgents.length > 0;
+    const folded = this.foldedSpaces.has(w.id);
+    const hasBlocked = childAgents.some(a => a.status === "blocked");
+    const hasWorking = childAgents.some(a => a.status === "working");
+    const hasDone = childAgents.some(a => a.status === "done");
+
+    const headerRow = h_flex()
+      .id(`space-hdr-${w.id}`)
+      .w_full()
+      .h(tree ? 28 : 30)
+      .px(8)
+      .gap(8)
+      .items_center()
+      .rounded(7)
+      .cursor_pointer()
+      .when(!hasAgents && on, el => el.bg(t.selected))
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .when(Boolean(tree), el => el.pl(18).child(svg("mods/workspace-chrome/branch.svg").size(13.5).flex_none().text_color(t.dim)))
+      .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+      .when(!tree && !letters, el => el.child(h_flex().w(14).flex_none().items_center().justify_center()
+        .child(emoji ? div().text_size(13.5).child(emoji) : div().size(9).rounded(3).bg(fill))))
+      .child(div().flex_initial().min_w(SIDE_MIN).truncate().font_semibold().text_size(13)
+        .text_color(on ? t.foreground : t.muted)
+        .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+      .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+      .when(hasAgents && folded && hasBlocked, el => el.child(h_flex().h(17).px(5).flex_none().items_center().justify_center().rounded(4)
+        .bg(t.ansi1).text_color("#11111b").text_size(10.5).font_bold().child("!")))
+      .when(hasAgents && folded && !hasBlocked && hasWorking, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+      .when(hasAgents && folded && !hasBlocked && !hasWorking && hasDone, el => el.child(div().size(7.5).flex_none().rounded_full().bg(t.done)))
+      .when(hasAgents, el => el.child(div().id(`sp-fold-${w.id}`).size(18).flex_none().flex().items_center().justify_center().rounded(4)
+        .text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.toggleSpaceFold(w.id, cx); })
+        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12))));
+
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
-      .px(8)
-      .h(tree ? 28 : 30)
       .flex_none()
-      .justify_center()
-      .rounded(7)
-      .when(on, (el) => el.bg(t.selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
-      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
+      .when(hasAgents, el => el.mb(4).gap(4))
+      .when(this.pressed === w.id && this.over !== w.id, el => el.opacity(0.5))
+      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, el => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
           .when(fromIndex < i, line => line.bottom(0))
           .when(fromIndex > i, line => line.top(0)),
@@ -568,17 +700,11 @@ export class SpaceList {
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
-      .child(
-        h_flex()
-          .gap(9)
-          .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
-          .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
-            .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
-      );
+      .child(headerRow)
+      .when(hasAgents && !folded, el => el.child(div().w_full().pl(12)
+        .child(v_flex().w_full().pl(10).gap(4)
+          .border_l(on ? 2 : 1).border_color(on ? t.accent : t.border)
+          .children(childAgents.map(a => this.renderAgentChild(a, t))))));
   }
 
   compact({ w }, t, fill) {
@@ -605,6 +731,24 @@ export class SpaceList {
 
   rows(t, collapsed, sp) {
     const ms = machines();
+    const allAgents = agents();
+    this.tabsById = new Map(sp.flatMap(s => s.tabs ?? []).map(tab => [tab.id, tab]));
+    this.sessionsByPane = new Map((shared("studio.usage")?.sessions ?? []).map(s => [s.paneId, s]));
+    this.agentsBySpace = new Map();
+    for (const a of allAgents) {
+      if (!this.agentsBySpace.has(a.space)) this.agentsBySpace.set(a.space, []);
+      this.agentsBySpace.get(a.space).push(a);
+    }
+    const orderedAddresses = [];
+    for (const s of sp) {
+      const list = this.agentsBySpace.get(s.id);
+      if (list) {
+        list.sort((a, b) => (AGENT_RANK[b.status] ?? 0) - (AGENT_RANK[a.status] ?? 0) || (b.seq ?? 0) - (a.seq ?? 0));
+        for (const a of list) orderedAddresses.push(a.address);
+      }
+    }
+    if (orderedAddresses.length) setAgentOrder(orderedAddresses);
+
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
     // Absent spaces can be on a machine whose layout has not loaded yet.

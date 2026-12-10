@@ -82,6 +82,7 @@ function savedPanels() {
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
+    this.hoveredTab = null;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.usageBusy = false;
@@ -97,8 +98,7 @@ export default class Tabs extends View {
         const cmd = await nextCommand();
         if (this.closed) return;
         const space = spaces().find(p => p.active);
-        if (cmd === "open-usage") this.choosePanel(space, "usage", cx);
-        else if (cmd === "toggle-usage") this.choosePanel(space, usageShownNow() ? null : "usage", cx);
+        if (cmd === "open-usage" || cmd === "toggle-usage") run("studio-side.toggle-quotas");
         else if (cmd === "refresh-usage") this.collectUsage(cx, true);
         else if (cmd === "open-review") this.choosePanel(space, "changes", cx);
         else if (cmd === "toggle-review") {
@@ -117,7 +117,7 @@ export default class Tabs extends View {
       if (this.closed) return;
       if (window()?.visible === false) return;
       this.usageTick += 1;
-      if (usageShownNow() || this.usageTick % 3 === 0) this.collectUsage(cx, false);
+      if (this.usageTick % 2 === 0) this.collectUsage(cx, false);
     });
   }
 
@@ -134,9 +134,11 @@ export default class Tabs extends View {
     this.usageMachine = machine;
     if (showBusy) setShared("studio.usage.busy", { busy: true, machine, error: null });
     const panesJson = JSON.stringify(openPanesArg(agents(), panes()));
+    const collectArgs = ["--panes", panesJson];
+    if (showBusy) collectArgs.push("--force-grok");
     cx.spawn(async cx => {
       try {
-        const res = await exec("sh", ["-c", 'exec "$HOME/.local/bin/studio-usage-collect" "$@"', "_", "--panes", panesJson], { on: machine, timeout: 8000 });
+        const res = await exec("sh", ["-c", 'exec "$HOME/.local/bin/studio-usage-collect" "$@"', "_", ...collectArgs], { on: machine, timeout: 8000 });
         if (this.closed) return;
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || "").trim() || `exit ${res.code}`);
         const report = JSON.parse(res.stdout);
@@ -186,14 +188,27 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
   }
 
+  savedBottoms() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("studio.panels.bottom") ?? "{}");
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch { return {}; }
+  }
+
+  saveBottom(space, value) {
+    if (checking() || !space) return;
+    const all = this.savedBottoms();
+    if (all[space] === value) return;
+    localStorage.setItem("studio.panels.bottom", JSON.stringify({ ...all, [space]: value }));
+  }
+
   showPanel(value, cx) {
     const pending = { want: value };
     this.pending = pending;
-    // The commands and a reset can both land before the next paint.
-    cx.timer.after(1000, cx => {
+    cx.timer.after(1000, cx2 => {
       if (this.pending !== pending) return;
       this.pending = null;
-      cx.notify();
+      cx2.notify();
     });
     if (value) {
       run("layout.select", { stack: "panel-body", child: value });
@@ -203,18 +218,31 @@ export default class Tabs extends View {
     }
   }
 
-  choosePanel(space, value, cx) {
-    if (space) this.savePanel(space.id, value);
-    this.showPanel(value, cx);
-  }
-
-  chooseBottom(value, cx) {
+  showBottom(value, cx) {
+    const pending = { want: value };
+    this.pendingBottom = pending;
+    cx.timer.after(1000, cx2 => {
+      if (this.pendingBottom !== pending) return;
+      this.pendingBottom = null;
+      cx2.notify();
+    });
     if (value) {
       run("layout.select", { stack: "bottom-body", child: value });
       run("layout.show", { id: "bottom-panel" });
     } else {
       run("layout.hide", { id: "bottom-panel" });
     }
+  }
+
+  choosePanel(space, value, cx) {
+    if (space) this.savePanel(space.id, value);
+    this.showPanel(value, cx);
+  }
+
+  chooseBottom(value, cx) {
+    const space = spaces().find(s => s.active);
+    if (space) this.saveBottom(space.id, value);
+    this.showBottom(value, cx);
     cx?.notify?.();
   }
 
@@ -259,27 +287,48 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The first space follows the saved layout clicks. Only a space switch
-  // restores a panel from the tab row's own store.
-  syncPanel(space, panel, body, enabled, cx) {
-    if (!space || !panel) return;
-    const now = shownPanel(panel, body);
-    const stored = savedPanels()[space.id];
-    if (space.id !== this.space) {
-      const switching = this.space !== undefined;
+  // Restore both right and bottom panel state on startup/reload and on space switch.
+  syncPanel(space, panel, body, bottomPanel, bottomBody, enabled, cx) {
+    if (!space) return;
+    const isNewSpace = space.id !== this.space;
+    if (isNewSpace) {
       this.space = space.id;
       this.pending = null;
-      const want = enabled.includes(stored) ? stored : null;
-      if (switching && want !== now) {
-        this.showPanel(want, cx);
-        return;
+      this.pendingBottom = null;
+    }
+
+    if (panel) {
+      const now = shownPanel(panel, body);
+      const panelsMap = savedPanels();
+      const hasStored = Object.prototype.hasOwnProperty.call(panelsMap, space.id);
+      const stored = panelsMap[space.id];
+      if (isNewSpace && hasStored) {
+        const want = enabled.includes(stored) ? stored : null;
+        if (want !== now) {
+          this.showPanel(want, cx);
+        }
+      } else if (!this.pending || this.pending.want === now) {
+        this.pending = null;
+        if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
+          this.savePanel(space.id, now);
+        }
       }
     }
-    if (this.pending && this.pending.want !== now) return;
-    this.pending = null;
-    // Keep choices for panels available in a different composition.
-    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
-      this.savePanel(space.id, now);
+
+    if (bottomPanel) {
+      const nowBottom = shownPanel(bottomPanel, bottomBody);
+      const bottomsMap = this.savedBottoms();
+      const hasStoredB = Object.prototype.hasOwnProperty.call(bottomsMap, space.id);
+      const storedB = bottomsMap[space.id];
+      if (isNewSpace && hasStoredB) {
+        const wantB = (storedB === "runner" || storedB === "profile") ? storedB : null;
+        if (wantB !== nowBottom) {
+          this.showBottom(wantB, cx);
+        }
+      } else if (!this.pendingBottom || this.pendingBottom.want === nowBottom) {
+        this.pendingBottom = null;
+        this.saveBottom(space.id, nowBottom);
+      }
     }
   }
 
@@ -306,8 +355,7 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
-    const baseEnabled = shared("workspace.panels") ?? ["files", "changes"];
-    const enabled = baseEnabled.includes("usage") ? baseEnabled : [...baseEnabled, "usage"];
+    const enabled = (shared("workspace.panels") ?? ["files", "changes"]).filter(p => p === "files" || p === "changes");
     if (!checking() && space && this.usageMachine !== undefined && (space.machine ?? null) !== this.usageMachine) {
       this.collectUsage(cx, false);
     }
@@ -321,8 +369,8 @@ export default class Tabs extends View {
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
-    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("usage") ? 104 : 0) + 188;
-    const iconWidths = (enabled.filter(panel => panel === "files" || panel === "changes" || panel === "usage").length + 2) * 32;
+    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + 188;
+    const iconWidths = (enabled.length + 2) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -339,18 +387,28 @@ export default class Tabs extends View {
     const sheetInk = sheetColor && inkOn(sheetColor);
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const foot = side => svg(`mods/studio-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
+    const editorMeta = shared("studio.editor.meta") ?? {};
     const item = (c, i) => {
       const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
       const program = lead?.program;
+      const edMeta = editorMeta[c.id];
       const name = label(c, lead);
-      const programSheet = c.active && sheetColor;
-      const ink = c.active ? sheetInk ?? t.foreground : t.muted;
+      const hovered = this.hoveredTab === c.id;
+      const showClose = c.active || hovered;
+      const ink = c.active ? sheetInk ?? t.foreground : hovered ? t.foreground : t.muted;
       const squeeze = narrowTab;
-      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 10).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5).font_medium()
-        .when(c.active, el => el.bg(sheetColor ?? t.background)
+      const tab = h_flex().id(`tab-${c.id}`).px(squeeze ? 4 : 10).gap(squeeze ? 4 : 7).items_center().flex_none().text_size(12.5).font_medium()
+        .when(c.active, el => el.h(TAB_HEIGHT).rounded_t(9).bg(sheetColor ?? t.background)
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
-        .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
+        .when(!c.active, el => el.h(28).rounded(7).hover(s => s.bg(t.hover).text_color(t.foreground)))
         .text_color(ink)
+        .on_hover((over, cx) => {
+          if (over) {
+            if (this.hoveredTab !== c.id) { this.hoveredTab = c.id; cx.notify(); }
+          } else if (this.hoveredTab === c.id) {
+            this.hoveredTab = null; cx.notify();
+          }
+        })
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
@@ -358,28 +416,32 @@ export default class Tabs extends View {
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
+        .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active || hovered ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
+        .when(!program?.icon && Boolean(edMeta), el => el.child(svg("mods/studio-editor/icons/file.svg").size(13.5).flex_none().text_color(c.active ? t.accent : ink)))
         .child(div().min_w(0).max_w(170).truncate().child(name))
+        .when(!squeeze && Boolean(edMeta?.dirty), el => el.child(div().size(6).flex_none().rounded(3).bg(t.ansi3).tooltip("Unsaved changes")))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(!squeeze, el => el.child(div().id(`close-${c.id}`).size(12).flex_none().flex().items_center().justify_center()
-          .when(c.active, el2 => el2.text_color(closeInk ?? t.dim).hover(s => s.text_color(ink)))
-          .when(!c.active, el2 => el2.text_color("#00000000").hover(s => s.text_color(t.foreground)))
-          .accessibility_label("Close tab").tooltip("Close tab")
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
-      return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
-        .when(!compact, el => el.px(9))
+        .when(!squeeze, el => el.child(showClose
+          ? div().id(`close-${c.id}`).size(12).flex_none().flex().items_center().justify_center()
+            .text_color(c.active ? (closeInk ?? t.dim) : t.dim)
+            .hover(s => s.text_color(c.active ? ink : t.foreground))
+            .accessibility_label("Close tab").tooltip("Close tab")
+            .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); })
+            .child(svg("mods/pane/close.svg").size(12))
+          : div().size(12).flex_none()));
+      return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_center().flex_none()
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
         .child(tab)
-        .when(c.active && !compact, el => el.child(foot("left").left(0)))
-        .when(c.active && !compact, el => el.child(foot("right").right(0)));
+        .when(c.active && !compact, el => el.child(foot("left").left(-9)))
+        .when(c.active && !compact, el => el.child(foot("right").right(-9)));
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     const bottomPanel = findNode(root, "bottom-panel"), bottomBody = findNode(root, "bottom-body");
-    this.syncPanel(space, panel, body, enabled, cx);
+    this.syncPanel(space, panel, body, bottomPanel, bottomBody, enabled, cx);
     const panelButton = (id, label, icon, badge = null) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
@@ -425,7 +487,7 @@ export default class Tabs extends View {
           .accessibility_label("Show sidebar").tooltip("Show sidebar").on_mouse_down("left", stop)
           .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
       .child(div().relative().flex_initial().min_w(0).h_full()
-        .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)
+        .child(h_flex().id("tab-scroll").h_full().items_end().when(!compact, el => el.px(9)).gap(compact ? 2 : 4).overflow_x_scroll().track_scroll(this.scroll)
           .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
           .children(shown.map(item)))
         .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
@@ -435,10 +497,9 @@ export default class Tabs extends View {
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(3)
         .when(panelIcons, el => el.child(bottomButton("runner", "Runner", "mods/studio-runner/icons/play.svg", runBadge)))
         .when(panelIcons, el => el.child(bottomButton("profile", "Profiler", "mods/studio-profile/icons/flame.svg", profBadge)))
-        .when(panelIcons && (enabled.includes("files") || enabled.includes("changes") || enabled.includes("usage")), el => el.child(div().w(1).h(14).mx(3).bg(t.border).flex_none()))
+        .when(panelIcons && (enabled.includes("files") || enabled.includes("changes")), el => el.child(div().w(1).h(14).mx(3).bg(t.border).flex_none()))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Review", "mods/studio-review/icons/review.svg")))
-        .when(panelIcons && enabled.includes("usage"), el => el.child(panelButton("usage", "Usage", "mods/studio-usage/usage.svg", usageBadge)))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))
