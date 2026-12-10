@@ -5,6 +5,7 @@ import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpu
 import { checking, focused, home, nextCommand, notify, panes, props, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
 import { detectLanguage, editorSyntaxColors, stripJsonc } from "./lang.js";
 import { basename, dirname, lineColAt, loadFileText, offsetForLine, saveFileText } from "./io.js";
+import { computeSmartBackspace, computeSmartEnter, computeSmartHome, computeSmartIndentStep } from "./smart-keys.js";
 
 const EDITOR_META_KEY = "studio.editor.meta";
 const EDITOR_CMD_KEY = "studio.editor.cmd";
@@ -115,6 +116,7 @@ export default class StudioEditor extends View {
     this.previewScroll = ScrollHandle.new();
 
     this.savedText = "";
+    this.lastText = "";
     this.lineCount = 1;
     this.cursor = { line: 1, col: 1 };
     this.scrollY = Number(savedView?.scrollY) || 0;
@@ -152,7 +154,38 @@ export default class StudioEditor extends View {
 
     this.editor.on("change", (_ev, cx2) => {
       if (this.suppressChange || this.closed) return;
-      const val = this.editor.value();
+      const prevText = this.lastText;
+      let val = this.editor.value();
+      try {
+        const sel = this.editor.selected_range();
+        if (sel) {
+          const enterEdit = computeSmartEnter(prevText, val, sel, this.tabSize, this.hardTabs, this.lang.syntaxId);
+          if (enterEdit) {
+            this.suppressChange = true;
+            try {
+              this.editor.replace(enterEdit.insert);
+              this.editor.set_selected_range({ start: enterEdit.cursorPos, end: enterEdit.cursorPos });
+              val = this.editor.value();
+            } finally {
+              this.suppressChange = false;
+            }
+          } else {
+            const bsEdit = computeSmartBackspace(prevText, val, sel, this.tabSize);
+            if (bsEdit) {
+              this.suppressChange = true;
+              try {
+                this.editor.set_selected_range(bsEdit);
+                this.editor.replace("");
+                val = this.editor.value();
+              } finally {
+                this.suppressChange = false;
+              }
+            }
+          }
+        }
+      } catch {}
+
+      this.lastText = val;
       this.dirty = val !== this.savedText;
       this.lineCount = val ? val.split("\n").length : 1;
       try {
@@ -512,6 +545,7 @@ export default class StudioEditor extends View {
       }
     }
     this.previewText = displayText;
+    this.lastText = displayText;
     this.previewBlocks = this.lang.syntaxId === "markdown" ? splitMarkdownBlocks(displayText) : [];
     this.dirty = restoredDraft;
     this.externalChanged = false;
@@ -683,6 +717,7 @@ export default class StudioEditor extends View {
       } finally {
         this.suppressChange = false;
       }
+      this.lastText = formatted;
       this.dirty = formatted !== this.savedText;
       this.lineCount = formatted ? formatted.split("\n").length : 1;
       this.cursor = { line: 1, col: 1 };
@@ -754,35 +789,50 @@ export default class StudioEditor extends View {
     if (mod && key === "s") {
       cx.stop_propagation();
       this.save(cx, false);
-      return;
     }
-    if (!this.preview && this.editor && (key.startsWith("arrow") || key === "pageup" || key === "pagedown" || key === "home" || key === "end")) {
-      cx.timer.every(1000, () => {
-      if (this.closed || checking()) return;
-      if (this.preview) {
-        this.capturePreviewScroll();
-        this.persistViewState(false);
-      } else if (this.editor) {
-        const prevStart = this.savedSel?.start ?? 0;
-        this.captureSelection();
-        if ((this.savedSel?.start ?? 0) !== prevStart) {
-          this.anchorLine = this.cursor.line;
-          this.scrollY = Math.max(0, (this.anchorLine - 1) * this.lineHeightPx());
-          this.persistViewState(false);
-        }
-      }
-    });
+  }
 
-    cx.spawn(async cx2 => {
-        await cx2.sleep(20);
-        if (this.closed || !this.editor) return;
-        this.captureSelection();
-        this.anchorLine = this.cursor.line;
-        this.scrollY = Math.max(0, (this.anchorLine - 1) * this.lineHeightPx());
-        this.persistViewState(false);
-        cx2.notify();
-      });
-    }
+  handleKeyUp(e, cx) {
+    if (this.preview || !this.editor || this.closed) return;
+    const key = (e?.key ?? "").toLowerCase();
+    const mods = e?.modifiers ?? {};
+    const shift = Boolean(mods.shift);
+    const ctrl = Boolean(mods.control);
+    const alt = Boolean(mods.alt);
+    const platform = Boolean(mods.platform);
+
+    const isSmartHome = key === "home" || (platform && !ctrl && !alt && key === "left");
+    const isPlainLeft = !ctrl && !alt && !platform && (key === "left" || key === "arrowleft");
+    const isPlainRight = !ctrl && !alt && !platform && (key === "right" || key === "arrowright");
+    const isNav = isSmartHome || isPlainLeft || isPlainRight || key.startsWith("arrow") || key === "up" || key === "down" || key === "pageup" || key === "pagedown" || key === "end";
+    if (!isNav) return;
+
+    const prevSel = this.savedSel ? { ...this.savedSel } : null;
+    try {
+      const val = this.editor.value();
+      let curSel = this.editor.selected_range();
+      if (!curSel) return;
+
+      let nextSel = null;
+      if (isSmartHome) {
+        nextSel = computeSmartHome(val, curSel, prevSel, shift);
+      } else if (isPlainLeft) {
+        nextSel = computeSmartIndentStep(val, curSel, prevSel, "left", this.tabSize, shift);
+      } else if (isPlainRight) {
+        nextSel = computeSmartIndentStep(val, curSel, prevSel, "right", this.tabSize, shift);
+      }
+
+      if (nextSel) {
+        this.editor.set_selected_range(nextSel);
+        curSel = nextSel;
+      }
+      this.savedSel = { start: curSel.start ?? 0, end: curSel.end ?? 0 };
+      this.cursor = lineColAt(val, this.savedSel.start);
+      this.anchorLine = this.cursor.line;
+      this.scrollY = Math.max(0, (this.anchorLine - 1) * this.lineHeightPx());
+      this.persistViewState(false);
+      cx.notify();
+    } catch {}
   }
 
   render() {
@@ -796,6 +846,7 @@ export default class StudioEditor extends View {
       .bg(t.background)
       .text_color(t.foreground)
       .on_key_down((e, cx2) => this.handleKeyDown(e, cx2))
+      .on_key_up((e, cx2) => this.handleKeyUp(e, cx2))
       // Editor or Markdown GFM Preview surface
       .when(Boolean(this.error), el => el.child(v_flex().flex_1().min_h(0).items_center().justify_center().p(20).gap(8)
         .child(div().text_size(13).font_medium().text_color(t.ansi1).child(this.error))
