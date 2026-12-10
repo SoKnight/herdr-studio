@@ -9,7 +9,7 @@ import {
   InlineCommentComposer, addComment, clearRepoComments, commentsForRepo, deleteComment,
   deliverCommentsToAgent, lineRangeLabel, pickDefaultAgent, repoKeyOf, spaceAgents, updateComment,
 } from "./comments.js";
-import { VIEW_KEY, openFileInEditor, openReview } from "./tabs.js";
+import { VIEW_KEY, openFileInEditor, openFileInIdea, openReview } from "./tabs.js";
 import { editorSyntaxColors, langInfoForPath, tokenizeCode } from "./syntax.js";
 
 const stop = (_e, cx) => cx.stop_propagation();
@@ -701,6 +701,17 @@ export class DiffView {
         .on_click((_e, cx2) => this.startInlineEdit(file, cx2))
         .child(svg("mods/studio-review/icons/edit.svg").size(11))
         .child(isEditingHere ? "Diff" : "Edit")))
+      .when(canEdit, el => {
+        const firstChangedLine = file.rows?.find(r => r.kind === "+" && r.newLine != null)?.newLine ?? 1;
+        return el.child(h_flex().id(`diff-idea-f-${fi}`).h(20).px(6).gap(3).flex_none().items_center().rounded(4)
+          .bg(t.raised).border(1).border_color(t.border).text_size(10.5).text_color(t.muted)
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .tooltip(`Open in IntelliJ IDEA at line ${firstChangedLine}`)
+          .on_mouse_down("left", stop)
+          .on_click(() => openFileInIdea(this.repo, file.path, firstChangedLine))
+          .child(svg("mods/studio-review/icons/external.svg").size(10.5))
+          .child("IDEA"));
+      })
       .when(canEdit, el => el.child(div().id(`diff-open-f-${fi}`).size(22).flex().items_center().justify_center().rounded(4)
         .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
         .tooltip("Open file in editor tab")

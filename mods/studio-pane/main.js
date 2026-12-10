@@ -143,6 +143,7 @@ export default class StudioPane extends View {
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => { cx.stop_propagation(); dispatchEditorCmd(p.tab, "preview-on"); })
           .child("Preview"))))
+      .child(toolBtn(`ed-idea-${pane}`, "external", "IDEA", false, "Open in IntelliJ IDEA at current line", "open-idea"))
       .child(toolBtn(`ed-wrp-${pane}`, "wrap", "", Boolean(meta?.softWrap), `Soft wrap: ${meta?.softWrap ? "On" : "Off"}`, "toggle-wrap"))
       .child(toolBtn(`ed-rld-${pane}`, "refresh", "", false, "Reload from disk", "reload"));
   }

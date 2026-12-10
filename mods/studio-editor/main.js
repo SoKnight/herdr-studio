@@ -4,7 +4,7 @@ import { View, div } from "gpui-kit";
 import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import { checking, focused, home, nextCommand, notify, panes, props, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
 import { detectLanguage, editorSyntaxColors, stripJsonc } from "./lang.js";
-import { basename, dirname, lineColAt, loadFileText, offsetForLine, saveFileText } from "./io.js";
+import { basename, dirname, lineColAt, loadFileText, offsetForLine, openInIdea, saveFileText } from "./io.js";
 import { computeSmartBackspace, computeSmartEnter, computeSmartHome, computeSmartIndentStep } from "./smart-keys.js";
 import { loadFileGitDiff } from "./git.js";
 
@@ -838,7 +838,20 @@ export default class StudioEditor extends View {
       case "preview-on": this.setPreview(true, cx); break;
       case "preview-off": this.setPreview(false, cx); break;
       case "toggle-diff": this.toggleDiff(cx); break;
+      case "open-idea": this.openExternallyInIdea(cx); break;
     }
+  }
+
+  openExternallyInIdea(cx) {
+    if (!this.path) return;
+    const line = this.cursor?.line || 1;
+    cx.spawn(async () => {
+      try {
+        await openInIdea(this.path, line, this.on);
+      } catch (e) {
+        notify({ title: "Open in IDEA failed", body: String(e?.message ?? e), level: "error", timeout: 4500 });
+      }
+    });
   }
 
   handleKeyDown(e, cx) {

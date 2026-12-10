@@ -1,5 +1,5 @@
 // Review tab management (reusable preview diff and pinned file/multibuffer tabs)
-import { run, setShared, shared, spaces } from "herdr";
+import { exec, notify, run, setShared, shared, spaces } from "herdr";
 import { basename } from "./git.js";
 
 export const MOD = "studio-review";
@@ -51,6 +51,35 @@ export function openFileInEditor(repo, relPath, line = null) {
     setShared(EDITOR_TABS_KEY, all);
   }
   return created;
+}
+
+export async function openFileInIdea(repo, relPath, line = null) {
+  if (!repo?.root || !relPath) return;
+  const fullPath = `${repo.root.replace(/\/+$/, "")}/${String(relPath).replace(/^\/+/, "")}`;
+  const script = [
+    'BIN=""',
+    'for cand in \\',
+    '  "$(command -v idea 2>/dev/null)" \\',
+    '  "$HOME/.local/share/JetBrains/Toolbox/scripts/idea" \\',
+    '  "$HOME/.local/share/JetBrains/Toolbox/apps/intellij-idea/bin/idea" \\',
+    '  "$HOME/.local/share/JetBrains/Toolbox/apps/intellij-idea-ultimate/bin/idea" \\',
+    '  "/Applications/IntelliJ IDEA.app/Contents/MacOS/idea" \\',
+    '  "$HOME/Applications/IntelliJ IDEA.app/Contents/MacOS/idea" \\',
+    '  "$HOME/Applications/IntelliJ IDEA Ultimate.app/Contents/MacOS/idea"; do',
+    '  if [ -n "$cand" ] && [ -x "$cand" ]; then BIN="$cand"; break; fi',
+    'done',
+    'if [ -z "$BIN" ]; then echo "IntelliJ IDEA CLI not found" >&2; exit 1; fi',
+    'if [ -n "$2" ]; then nohup "$BIN" --line "$2" "$1" >/dev/null 2>&1 &',
+    'else nohup "$BIN" "$1" >/dev/null 2>&1 & fi',
+  ].join("\n");
+  try {
+    const res = await exec("sh", ["-c", script, "open-idea", fullPath, line ? String(line) : ""], { on: repo.on ?? null, timeout: 10000 });
+    if (res.code !== 0) {
+      notify({ title: "Open in IDEA failed", body: (res.stderr || res.stdout || "").trim(), level: "error", timeout: 4500 });
+    }
+  } catch (e) {
+    notify({ title: "Open in IDEA failed", body: String(e?.message ?? e), level: "error", timeout: 4500 });
+  }
 }
 
 export function openReview(view, { pinned = false } = {}) {

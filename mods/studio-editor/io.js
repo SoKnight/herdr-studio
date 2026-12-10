@@ -81,3 +81,27 @@ export async function saveFileText(path, text, expected, on = null) {
     throw new Error((res.stderr || res.stdout || "Remote write failed").trim());
   }
 }
+
+export async function openInIdea(fullPath, line = null, on = null) {
+  if (!fullPath) return;
+  const script = [
+    'BIN=""',
+    'for cand in \\',
+    '  "$(command -v idea 2>/dev/null)" \\',
+    '  "$HOME/.local/share/JetBrains/Toolbox/scripts/idea" \\',
+    '  "$HOME/.local/share/JetBrains/Toolbox/apps/intellij-idea/bin/idea" \\',
+    '  "$HOME/.local/share/JetBrains/Toolbox/apps/intellij-idea-ultimate/bin/idea" \\',
+    '  "/Applications/IntelliJ IDEA.app/Contents/MacOS/idea" \\',
+    '  "$HOME/Applications/IntelliJ IDEA.app/Contents/MacOS/idea" \\',
+    '  "$HOME/Applications/IntelliJ IDEA Ultimate.app/Contents/MacOS/idea"; do',
+    '  if [ -n "$cand" ] && [ -x "$cand" ]; then BIN="$cand"; break; fi',
+    'done',
+    'if [ -z "$BIN" ]; then echo "IntelliJ IDEA CLI not found" >&2; exit 1; fi',
+    'if [ -n "$2" ]; then nohup "$BIN" --line "$2" "$1" >/dev/null 2>&1 &',
+    'else nohup "$BIN" "$1" >/dev/null 2>&1 & fi',
+  ].join("\n");
+  const res = await exec("sh", ["-c", script, "open-idea", fullPath, line ? String(line) : ""], { on, timeout: 10000 });
+  if (res.code !== 0) {
+    throw new Error((res.stderr || res.stdout || "Failed to launch IntelliJ IDEA").trim());
+  }
+}
