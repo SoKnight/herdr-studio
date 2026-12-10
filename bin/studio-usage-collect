@@ -761,6 +761,39 @@ def _clean_chat_title(raw: str, max_len: int = 72) -> str:
     return s[: max_len - 1].rstrip() + "…" if len(s) > max_len else s
 
 
+def _unescape_pbtxt_str(s: str) -> str:
+    """Decode protobuf text-format string escapes (octal/hex UTF-8 bytes and raw UTF-8)."""
+    out = bytearray()
+    i = 0
+    n = len(s)
+    simple = {"n": 10, "r": 13, "t": 9, '"': 34, "'": 39, "\\": 92}
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt in "01234567":
+                j = i + 1
+                while j < n and j < i + 4 and s[j] in "01234567":
+                    j += 1
+                out.append(int(s[i + 1:j], 8) & 0xFF)
+                i = j
+                continue
+            if nxt == "x" and i + 3 < n:
+                try:
+                    out.append(int(s[i + 2:i + 4], 16))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
 def resolve_agy_chat_title(session_id: str) -> str:
     if not session_id or session_id.startswith("anon-"):
         return ""
@@ -770,7 +803,7 @@ def resolve_agy_chat_title(session_id: str) -> str:
         try:
             m = re.search(r'title\s*:\s*"((?:[^"\\]|\\.)*)"', ann.read_text(encoding="utf-8", errors="ignore"))
             if m:
-                title = bytes(m.group(1), "utf-8").decode("unicode_escape", errors="ignore")
+                title = _unescape_pbtxt_str(m.group(1))
                 cleaned = _clean_chat_title(title)
                 if cleaned:
                     return cleaned

@@ -535,8 +535,8 @@ export class DiffView {
           else if (this.hoveredCardKey === blockKey) this.hoveredCardKey = null;
           cx2.notify();
         })
-        // Left gutter action slot (matches renderCodeRow w(22))
-        .child(h_flex().w(22).pt(3).flex_none().items_center().justify_center()
+        // Left gutter action slot (matches renderCodeRow w(38))
+        .child(h_flex().w(38).pt(3).flex_none().items_center().justify_end()
           .when(isHovered || matchingComments.length > 0, el => el.child(
             div().id(`doc-cmt-${fi}-${block.id}`).size(17).flex().items_center().justify_center().rounded(4)
               .bg(matchingComments.length > 0 ? t.accent : t.raised)
@@ -620,7 +620,7 @@ export class DiffView {
           cx2.notify();
         })
         .on_mouse_down("left", (e, cx2) => this.handleRowClick(file, row, Boolean(e.modifiers?.shift), cx2))
-        .child(h_flex().w(docToggleBlockKey ? 40 : 22).flex_none().gap(2).items_center().justify_center()
+        .child(h_flex().w(38).flex_none().gap(2).items_center().justify_end()
           .when(Boolean(docToggleBlockKey) && hovered, el => el.child(
             div().id(`doc-to-render-${fi}-${idx}`).size(17).flex().items_center().justify_center().rounded(4)
               .bg(t.accent + "28").text_color(t.accent).cursor_pointer()
