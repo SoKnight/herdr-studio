@@ -535,8 +535,8 @@ export class DiffView {
           else if (this.hoveredCardKey === blockKey) this.hoveredCardKey = null;
           cx2.notify();
         })
-        // Left gutter action slot (matches renderCodeRow w(38))
-        .child(h_flex().w(38).pt(3).flex_none().items_center().justify_end()
+        // Left gutter action slot (matches renderCodeRow w(22))
+        .child(h_flex().w(22).pt(3).flex_none().items_center().justify_center()
           .when(isHovered || matchingComments.length > 0, el => el.child(
             div().id(`doc-cmt-${fi}-${block.id}`).size(17).flex().items_center().justify_center().rounded(4)
               .bg(matchingComments.length > 0 ? t.accent : t.raised)
@@ -620,13 +620,7 @@ export class DiffView {
           cx2.notify();
         })
         .on_mouse_down("left", (e, cx2) => this.handleRowClick(file, row, Boolean(e.modifiers?.shift), cx2))
-        .child(h_flex().w(38).flex_none().gap(2).items_center().justify_end()
-          .when(Boolean(docToggleBlockKey) && hovered, el => el.child(
-            div().id(`doc-to-render-${fi}-${idx}`).size(17).flex().items_center().justify_center().rounded(4)
-              .bg(t.accent + "28").text_color(t.accent).cursor_pointer()
-              .tooltip("Render as IDEA doc card")
-              .on_mouse_down("left", stop).on_click((_e, cx2) => this.toggleBlockDoc(docToggleBlockKey, false, cx2))
-              .child(svg("mods/studio-review/icons/book.svg").size(11))))
+        .child(h_flex().w(22).flex_none().items_center().justify_center()
           .when(Boolean(lineNum) && (hovered || totalHere > 0), el => el.child(
             div().id(`row-cmt-${fi}-${idx}`).size(17).flex().items_center().justify_center().rounded(4)
               .bg(totalHere > 0 ? t.accent : t.raised).text_color(totalHere > 0 ? t.accent_foreground : t.accent)
@@ -745,7 +739,24 @@ export class DiffView {
             }
             const isRendered = this.docOverrides.has(bKey) ? this.docOverrides.get(bKey) : (this.docsRendered && item.defaultRendered);
             if (isRendered) return [this.renderDocCard(file, fi, item, bKey, repoComments, t, cx)];
-            return item.rawRows.map((entry, ri) => this.renderCodeRow(file, fi, entry.row, entry.idx, repoComments, t, cx, ri === 0 ? bKey : null));
+            const rawHovered = this.hoveredCardKey === bKey;
+            return [
+              v_flex().id(`doc-raw-wrap-${fi}-${item.id}`).w_full().flex_none().relative()
+                .on_hover((over, cx2) => {
+                  if (over) this.hoveredCardKey = bKey;
+                  else if (this.hoveredCardKey === bKey) this.hoveredCardKey = null;
+                  cx2.notify();
+                })
+                .children(item.rawRows.map(entry => this.renderCodeRow(file, fi, entry.row, entry.idx, repoComments, t, cx)))
+                .when(rawHovered, el => el.child(
+                  h_flex().id(`doc-to-render-${fi}-${item.id}`).absolute().top(2).right(18).h(18).px(5).gap(3).flex_none().items_center().rounded(4)
+                    .bg(t.raised).border(1).border_color(t.border).text_size(10).text_color(t.dim)
+                    .hover(st => st.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+                    .tooltip(`Render ${item.flavor === "kdoc" ? "KDoc" : "Javadoc"}`)
+                    .on_mouse_down("left", stop).on_click((_e, cx2) => this.toggleBlockDoc(bKey, false, cx2))
+                    .child(svg("mods/studio-review/icons/book.svg").size(10.5)).child("Render")
+                )),
+            ];
           }
           if (item.type === "comment-group") {
             const gKey = `${fileKey}#${item.id}`;
