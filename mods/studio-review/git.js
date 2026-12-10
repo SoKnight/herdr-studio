@@ -1,5 +1,5 @@
 // Git and file operations via herdr-core (supports both local and remote hosts)
-import { exec, readTextFile } from "herdr";
+import { exec, readTextFile, writeTextFile } from "herdr";
 
 // Read-only commands avoid index.lock and fsmonitor cookies so watchFolder never loops
 const READ_FLAGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -260,9 +260,22 @@ export async function loadFileDiff(repo, file, sourceMode = "working", mergeBase
 
 export const stageFile = (repo, path) => exec("git", ["add", "--", path], { cwd: repo.root, on: repo.on });
 
+export async function stagePaths(repo, paths) {
+  const unique = [...new Set((paths ?? []).filter(Boolean))];
+  if (!unique.length) return { code: 0, stdout: "", stderr: "" };
+  return exec("git", ["add", "--", ...unique], { cwd: repo.root, on: repo.on });
+}
+
 export async function unstageFile(repo, path) {
   if (!repo.hasHead) return exec("git", ["rm", "--cached", "-q", "--", path], { cwd: repo.root, on: repo.on });
   return exec("git", ["reset", "-q", "HEAD", "--", path], { cwd: repo.root, on: repo.on });
+}
+
+export async function unstagePaths(repo, paths) {
+  const unique = [...new Set((paths ?? []).filter(Boolean))];
+  if (!unique.length) return { code: 0, stdout: "", stderr: "" };
+  if (!repo.hasHead) return exec("git", ["rm", "--cached", "-q", "--", ...unique], { cwd: repo.root, on: repo.on });
+  return exec("git", ["reset", "-q", "HEAD", "--", ...unique], { cwd: repo.root, on: repo.on });
 }
 
 export async function discardFile(repo, file) {
@@ -275,4 +288,53 @@ export const stageAll = repo => exec("git", ["add", "-A"], { cwd: repo.root, on:
 export async function unstageAll(repo) {
   if (!repo.hasHead) return exec("git", ["rm", "-r", "--cached", "-q", "."], { cwd: repo.root, on: repo.on });
   return exec("git", ["reset", "-q", "HEAD"], { cwd: repo.root, on: repo.on });
+}
+
+export function fullRepoPath(repo, relPath) {
+  if (!repo?.root) return relPath;
+  return `${repo.root.replace(/\/+$/, "")}/${String(relPath ?? "").replace(/^\/+/, "")}`;
+}
+
+function toBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+export async function readRepoFile(repo, relPath) {
+  return readTextFile(fullRepoPath(repo, relPath), { on: repo?.on ?? null });
+}
+
+export async function saveRepoFile(repo, relPath, text, expected) {
+  const fullPath = fullRepoPath(repo, relPath);
+  if (!repo?.on) {
+    await writeTextFile(fullPath, text, expected);
+    return;
+  }
+  const b64 = toBase64Utf8(text);
+  const py = [
+    "import base64, os, pathlib, sys, tempfile",
+    "p = pathlib.Path(sys.argv[1])",
+    "data = base64.b64decode(sys.argv[2])",
+    "p.parent.mkdir(parents=True, exist_ok=True)",
+    "fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix='.herdr-rev-')",
+    "try:",
+    "    with os.fdopen(fd, 'wb') as f:",
+    "        f.write(data)",
+    "    if p.exists():",
+    "        os.chmod(tmp, p.stat().st_mode & 0o777)",
+    "    os.replace(tmp, p)",
+    "except Exception:",
+    "    try: os.unlink(tmp)",
+    "    except OSError: pass",
+    "    raise",
+  ].join("\n");
+  const res = await exec("python3", ["-c", py, fullPath, b64], { on: repo.on, timeout: 15000 });
+  if (res.code !== 0) {
+    throw new Error((res.stderr || res.stdout || "Remote save failed").trim());
+  }
 }

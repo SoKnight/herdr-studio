@@ -4,8 +4,54 @@ import { basename } from "./git.js";
 
 export const MOD = "studio-review";
 export const VIEW_KEY = "studio.review.view"; // { [spaceId]: { tab, view, at } }
+const EDITOR_TABS_KEY = "studio.editor.tabs";
 
 const tabIds = spaceId => new Set(spaces().find(s => s.id === spaceId)?.tabs.map(t => t.id) ?? []);
+
+export function openFileInEditor(repo, relPath, line = null) {
+  if (!repo?.root || !relPath) return null;
+  const space = spaces().find(s => s.active);
+  if (!space) return null;
+
+  const fullPath = `${repo.root.replace(/\/+$/, "")}/${String(relPath).replace(/^\/+/, "")}`;
+  const on = repo.on ?? null;
+  const key = `${on ?? ""}::${fullPath}`;
+  const existing = tabIds(space.id);
+  const all = { ...(shared(EDITOR_TABS_KEY) ?? {}) };
+  const map = { ...(all[space.id] ?? {}) };
+
+  for (const [k, tid] of Object.entries(map)) {
+    if (!existing.has(tid)) delete map[k];
+  }
+
+  if (map[key] && existing.has(map[key])) {
+    all[space.id] = map;
+    setShared(EDITOR_TABS_KEY, all);
+    run("tab.select", { id: map[key] });
+    return map[key];
+  }
+
+  const before = tabIds(space.id);
+  run("tab.new", {
+    space: space.id,
+    name: basename(fullPath),
+    mod: "studio-editor",
+    props: {
+      path: fullPath,
+      on,
+      repo: repo.root,
+      line: line ? Number(line) : null,
+      space: space.id,
+    },
+  });
+  const created = [...tabIds(space.id)].find(id => !before.has(id)) ?? null;
+  if (created) {
+    map[key] = created;
+    all[space.id] = map;
+    setShared(EDITOR_TABS_KEY, all);
+  }
+  return created;
+}
 
 export function openReview(view, { pinned = false } = {}) {
   const space = spaces().find(s => s.active);

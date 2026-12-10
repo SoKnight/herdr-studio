@@ -1,42 +1,20 @@
 // Diff viewer tab: single-file + multibuffer, IDEA-style Javadoc/KDoc cards,
 // comment folding, per-block hover toggle, lightweight syntax highlighting, and inline comments.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { Editor, EditorState, h_flex, v_flex } from "gpui-base";
 import { checking, focused, notify, panes, props, setShared, settings, shared, spaces, theme, watchFolder, window } from "herdr";
-import { basename, dirname, listChanges, loadFileDiff, resolveRepo } from "./git.js";
+import { basename, dirname, listChanges, loadFileDiff, readRepoFile, resolveRepo, saveRepoFile } from "./git.js";
 import { buildDisplayItems } from "./doc-parser.js";
 import {
   InlineCommentComposer, addComment, clearRepoComments, commentsForRepo, deleteComment,
   deliverCommentsToAgent, lineRangeLabel, pickDefaultAgent, repoKeyOf, spaceAgents, updateComment,
 } from "./comments.js";
-import { VIEW_KEY, openReview } from "./tabs.js";
+import { VIEW_KEY, openFileInEditor, openReview } from "./tabs.js";
+import { editorSyntaxColors, langInfoForPath, tokenizeCode } from "./syntax.js";
 
 const stop = (_e, cx) => cx.stop_propagation();
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
 const POLL_MS = 10000;
-
-const KW_RE = /^(fun|val|var|class|interface|object|data|sealed|enum|override|open|abstract|private|public|protected|internal|final|static|void|return|if|else|when|for|while|do|break|continue|import|package|export|default|from|const|let|function|async|await|try|catch|finally|throw|throws|new|super|this|true|false|null|nil|undefined|fn|pub|use|mod|struct|impl|match|type|extends|implements)$/;
-
-function tokenizeCode(text, t) {
-  if (!text || text.length > 240) return [{ text: text || " ", color: t.foreground }];
-  const out = [];
-  const re = /(\/\/.*$|"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|`[^`\\]*(?:\\.[^`\\]*)*`|@[A-Za-z_]\w*|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b)/g;
-  let last = 0, m;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) out.push({ text: text.slice(last, m.index), color: t.foreground });
-    const tok = m[0];
-    let color = t.foreground;
-    if (tok.startsWith("//")) color = t.dim;
-    else if (tok[0] === '"' || tok[0] === "'" || tok[0] === "`") color = t.ansi2;
-    else if (tok[0] === "@") color = t.ansi3;
-    else if (/^\d/.test(tok)) color = "#fab387";
-    else if (KW_RE.test(tok)) color = t.accent;
-    out.push({ text: tok, color });
-    last = re.lastIndex;
-  }
-  if (last < text.length) out.push({ text: text.slice(last), color: t.foreground });
-  return out.length ? out : [{ text: " ", color: t.foreground }];
-}
 
 function tokenizeInlineDoc(text, t) {
   const out = [];
@@ -105,6 +83,16 @@ export class DiffView {
     this.editCommentId = null;
     this.selectedAgent = localStorage.getItem("studio_review.last_agent") || null;
 
+    this.editingFileKey = null;
+    this.editingFile = null;
+    this.inlineEditor = null;
+    this.inlineSavedText = "";
+    this.inlineDirty = false;
+    this.inlineLoading = false;
+    this.inlineSaving = false;
+    this.inlineError = null;
+    this.inlineSuppress = false;
+
     if (checking()) return;
     this.claim();
     this.load(cx, true);
@@ -118,6 +106,8 @@ export class DiffView {
   close() {
     this.closed = true;
     try { this.watcher?.cancel(); } catch {}
+    try { this.inlineEditor?.release(); } catch {}
+    this.inlineEditor = null;
   }
 
   focus() {
@@ -263,6 +253,111 @@ export class DiffView {
   toggleBlockDoc(blockKey, currentRendered, cx) {
     this.docOverrides.set(blockKey, !currentRendered);
     cx.notify();
+  }
+
+  closeInlineEdit(cx) {
+    try { this.inlineEditor?.release(); } catch {}
+    this.inlineEditor = null;
+    this.editingFileKey = null;
+    this.editingFile = null;
+    this.inlineSavedText = "";
+    this.inlineDirty = false;
+    this.inlineLoading = false;
+    this.inlineSaving = false;
+    this.inlineError = null;
+    this.handle?.focus();
+    cx?.notify();
+  }
+
+  startInlineEdit(file, cx) {
+    if (!this.repo || !file?.path) return;
+    const fileKey = `${file.group}:${file.path}`;
+    if (this.editingFileKey === fileKey) {
+      this.closeInlineEdit(cx);
+      return;
+    }
+    try { this.inlineEditor?.release(); } catch {}
+    this.inlineEditor = null;
+    this.editingFileKey = fileKey;
+    this.editingFile = file;
+    this.inlineDirty = false;
+    this.inlineLoading = true;
+    this.inlineSaving = false;
+    this.inlineError = null;
+    this.collapsedFiles.delete(fileKey);
+    this.expandedAutoFiles.add(fileKey);
+    cx.notify();
+
+    cx.spawn(async cx2 => {
+      try {
+        const text = await readRepoFile(this.repo, file.path);
+        if (this.closed || this.editingFileKey !== fileKey) return;
+        if (text === null) {
+          this.inlineError = "File does not exist on disk";
+          return;
+        }
+        if (text.includes("\0")) {
+          this.inlineError = "Binary file cannot be edited";
+          return;
+        }
+        const lang = langInfoForPath(file.path);
+        const s = settings();
+        this.inlineSavedText = text;
+        this.inlineEditor = EditorState.new({
+          language: lang.editorLang,
+          value: text,
+          readonly: false,
+          line_numbers: true,
+          folding: true,
+          tab_size: lang.tabSize,
+          font_family: monoFont(),
+          font_size: s.font_size ?? 13,
+          syntax: editorSyntaxColors(theme()),
+        });
+        this.inlineEditor.on("change", (_ev, cx3) => {
+          if (this.inlineSuppress || this.closed || !this.inlineEditor) return;
+          this.inlineDirty = this.inlineEditor.value() !== this.inlineSavedText;
+          cx3.notify();
+        });
+        this.inlineEditor.focus();
+      } catch (e) {
+        if (!this.closed && this.editingFileKey === fileKey) {
+          this.inlineError = String(e?.message ?? e);
+        }
+      } finally {
+        if (this.editingFileKey === fileKey) this.inlineLoading = false;
+        cx2.notify();
+      }
+    });
+  }
+
+  saveInlineEdit(cx) {
+    if (!this.repo || !this.editingFile || !this.inlineEditor || this.inlineSaving) return;
+    const file = this.editingFile;
+    const text = this.inlineEditor.value();
+    const expected = this.inlineSavedText;
+    this.inlineSaving = true;
+    this.inlineError = null;
+    cx.notify();
+
+    cx.spawn(async cx2 => {
+      try {
+        await saveRepoFile(this.repo, file.path, text, expected);
+        if (this.closed) return;
+        this.inlineSavedText = text;
+        this.inlineDirty = this.inlineEditor ? this.inlineEditor.value() !== text : false;
+        notify({ title: "Saved", body: file.path, level: "info", timeout: 2200 });
+        this.load(cx2, true);
+      } catch (e) {
+        if (!this.closed) {
+          this.inlineError = String(e?.message ?? e);
+          notify({ title: "Save failed", body: this.inlineError, level: "error", timeout: 4500 });
+        }
+      } finally {
+        this.inlineSaving = false;
+        cx2.notify();
+      }
+    });
   }
 
   openComposer(anchor, cx, initialText = "", editId = null) {
@@ -492,7 +587,7 @@ export class DiffView {
       return { key: rowKey, file: file.path, startLine: lineNum, endLine: lineNum, side, snippet: row.text };
     };
     const composerHere = this.composingAnchor?.key === rowKey && this.composer;
-    const tokens = tokenizeCode(row.text, t);
+    const tokens = tokenizeCode(row.text, file.path, t);
     const sign = row.kind === "+" ? "+" : row.kind === "-" ? "−" : " ";
     const signColor = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
 
@@ -534,8 +629,10 @@ export class DiffView {
   renderFileBlock(file, fi, repoComments, t, cx) {
     const fileKey = `${file.group}:${file.path}`;
     const autoCollapse = (file.isLock || file.tooLarge) && !this.expandedAutoFiles.has(fileKey);
-    const collapsed = this.collapsedFiles.has(fileKey) || autoCollapse;
+    const isEditingHere = this.editingFileKey === fileKey;
+    const collapsed = !isEditingHere && (this.collapsedFiles.has(fileKey) || autoCollapse);
     const isSingle = this.loadedFiles.length === 1;
+    const canEdit = file.status !== "D" && !file.binary;
 
     const toggleFile = cx2 => {
       if (autoCollapse) { this.expandedAutoFiles.add(fileKey); this.collapsedFiles.delete(fileKey); }
@@ -549,12 +646,29 @@ export class DiffView {
       .on_click((_e, cx2) => toggleFile(cx2))
       .child(svg(`mods/studio-review/icons/chevron-${collapsed ? "right" : "down"}.svg`).size(13).text_color(t.dim))
       .child(div().font_medium().text_size(12.5).text_color(t.foreground).child(basename(file.path)))
+      .when(isEditingHere && this.inlineDirty, el => el.child(div().size(6).flex_none().rounded(3).bg(t.ansi3)))
       .when(Boolean(dirname(file.path)), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dirname(file.path))))
       .when(!dirname(file.path), el => el.child(div().flex_1()))
       .when(file.isLock, el => el.child(div().px(5).h(17).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("lock")))
       .when(file.tooLarge, el => el.child(div().px(5).h(17).flex().items_center().rounded(4).bg(t.ansi3 + "22").text_size(10).text_color(t.ansi3).child(`${file.rows.length} lines`)))
       .when(file.add > 0, el => el.child(div().text_size(11).text_color(t.ansi2).child(`+${file.add}`)))
       .when(file.del > 0, el => el.child(div().text_size(11).text_color(t.ansi1).child(`−${file.del}`)))
+      .when(canEdit, el => el.child(h_flex().id(`diff-edit-f-${fi}`).h(20).px(6).gap(4).flex_none().items_center().rounded(4)
+        .bg(isEditingHere ? t.accent + "28" : t.raised)
+        .border(1).border_color(isEditingHere ? t.accent : t.border)
+        .text_size(10.5).text_color(isEditingHere ? t.accent : t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+        .tooltip(isEditingHere ? "Return to diff view" : "Edit file inline")
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx2) => this.startInlineEdit(file, cx2))
+        .child(svg("mods/studio-review/icons/edit.svg").size(11))
+        .child(isEditingHere ? "Diff" : "Edit")))
+      .when(canEdit, el => el.child(div().id(`diff-open-f-${fi}`).size(22).flex().items_center().justify_center().rounded(4)
+        .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+        .tooltip("Open file in editor tab")
+        .on_mouse_down("left", stop)
+        .on_click(() => openFileInEditor(this.repo, file.path))
+        .child(svg("mods/studio-review/icons/external.svg").size(12))))
       .when(!isSingle, el => el.child(div().id(`diff-pin-f-${fi}`).size(22).flex().items_center().justify_center().rounded(4)
         .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Pin file in its own tab")
         .on_mouse_down("left", stop)
@@ -568,14 +682,35 @@ export class DiffView {
       .child(div().flex_1())
       .child(div().text_size(10.5).text_color(t.dim).child("expand"));
 
-    return v_flex().id(`diff-file-${fi}`).w_full().flex_none().rounded(8).overflow_hidden().border(1).border_color(t.border).bg(t.background)
+    const s = settings();
+    return v_flex().id(`diff-file-${fi}`).w_full().flex_none().rounded(8).overflow_hidden().border(1).border_color(isEditingHere ? t.accent + "88" : t.border).bg(t.background)
       .child(fileHeader)
-      .when(file.binary, el => el.child(div().p(12).text_size(12).text_color(t.dim).child("Binary file — diff hidden")))
-      .when(!file.binary && collapsed, el => el.child(div().px(12).py(8).text_size(11.5).text_color(t.dim).cursor_pointer()
+      .when(isEditingHere, el => el.child(v_flex().w_full().flex_none()
+        .child(h_flex().h(28).px(10).gap(6).items_center().bg(t.surface).border_b(1).border_color(t.border)
+          .child(div().text_size(11).text_color(this.inlineDirty ? t.ansi3 : t.dim)
+            .child(this.inlineLoading ? "Loading file…" : this.inlineDirty ? "Modified · Ctrl+S to save" : "Inline editor"))
+          .when(Boolean(this.inlineError), e2 => e2.child(div().text_size(11).text_color(t.ansi1).child(this.inlineError)))
+          .child(div().flex_1())
+          .child(h_flex().id(`diff-inline-save-${fi}`).h(20).px(8).gap(4).items_center().rounded(4).cursor_pointer()
+            .when(this.inlineDirty, e2 => e2.bg(t.accent).text_color(t.accent_foreground).font_semibold())
+            .when(!this.inlineDirty, e2 => e2.bg(t.raised).border(1).border_color(t.border).text_color(t.muted))
+            .text_size(10.5).on_mouse_down("left", stop).on_click((_e, cx2) => this.saveInlineEdit(cx2))
+            .child(this.inlineSaving ? "Saving…" : "Save"))
+          .child(h_flex().id(`diff-inline-close-${fi}`).h(20).px(7).items_center().rounded(4).cursor_pointer()
+            .bg(t.raised).border(1).border_color(t.border).text_size(10.5).text_color(t.muted)
+            .hover(st => st.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop).on_click((_e, cx2) => this.closeInlineEdit(cx2))
+            .child("Done")))
+        .when(Boolean(this.inlineEditor), e2 => e2.child(
+          div().w_full().h(isSingle ? 560 : 420).flex().flex_col()
+            .child(Editor.new(this.inlineEditor).font_family(monoFont()).text_size(s.font_size ?? 13).flex_1().min_h(0))
+        ))))
+      .when(!isEditingHere && file.binary, el => el.child(div().p(12).text_size(12).text_color(t.dim).child("Binary file — diff hidden")))
+      .when(!isEditingHere && !file.binary && collapsed, el => el.child(div().px(12).py(8).text_size(11.5).text_color(t.dim).cursor_pointer()
         .on_click((_e, cx2) => toggleFile(cx2))
         .child(autoCollapse ? "Auto-collapsed (lock or large diff) — click to expand" : "Collapsed — click to expand")))
-      .when(!file.binary && !collapsed && file.items.length === 0, el => el.child(div().p(12).text_size(12).text_color(t.dim).child("No changes to view")))
-      .when(!file.binary && !collapsed && file.items.length > 0, el => el.child(v_flex().w_full().py(4)
+      .when(!isEditingHere && !file.binary && !collapsed && file.items.length === 0, el => el.child(div().p(12).text_size(12).text_color(t.dim).child("No changes to view")))
+      .when(!isEditingHere && !file.binary && !collapsed && file.items.length > 0, el => el.child(v_flex().w_full().py(4)
         .children(file.items.flatMap(item => {
           if (item.type === "hunk") {
             return [div().id(`hunk-${fi}-${item.idx}`).w_full().px(12).py(3).my(2).bg(t.raised)
@@ -627,7 +762,16 @@ export class DiffView {
     return v_flex().id("studio-review-diff").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .on_key_down((e, cx2) => {
-        if (e.key === "r" && !e.modifiers?.control && !e.modifiers?.alt) this.load(cx2, true);
+        const key = (e?.key ?? "").toLowerCase();
+        const mod = Boolean(e?.modifiers?.control || e?.modifiers?.platform);
+        if (this.editingFileKey && mod && key === "s") {
+          cx2.stop_propagation();
+          this.saveInlineEdit(cx2);
+          return;
+        }
+        if (!this.editingFileKey && key === "r" && !e.modifiers?.control && !e.modifiers?.alt) {
+          this.load(cx2, true);
+        }
       })
       .child(h_flex().h(38).flex_none().px(12).gap(7).items_center().border_b(1).border_color(t.border).bg(t.chrome)
         .child(h_flex().h(24).p(1).rounded(6).bg(t.raised).border(1).border_color(t.border)
@@ -690,7 +834,7 @@ export class DiffView {
           .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
           .on_mouse_down("left", stop).on_click((_e, cx2) => { clearRepoComments(repoKey); cx2.notify(); })
           .child("Clear"))))
-      .child(v_flex().id("diff-scroll-body").flex_1().min_h(0).p(10).gap(10).overflow_y_scrollbar().mode("hover")
+      .child(v_flex().id("diff-scroll-body").flex_1().min_h(0).p(10).gap(10).overflow_y_scroll()
         .when(Boolean(this.error), e => e.child(div().p(12).rounded(8).bg(t.surface).border(1).border_color(t.border).text_size(12).text_color(t.muted).child(this.error)))
         .when(!this.error && this.loadedFiles.length === 0 && !this.loading, e => e.child(div().p(14).text_size(12.5).text_color(t.dim).child("No changes to view")))
         .children(this.loadedFiles.map((file, fi) => this.renderFileBlock(file, fi, repoComments, t, cx))));
