@@ -38,13 +38,13 @@ function renderInlineDoc(text, t) {
   return h_flex().flex_wrap().items_center().gap(3).text_size(12).line_height("18px")
     .children(parts.map(p => {
       if (p.kind === "code") {
-        return div().px(4).py(0.5).rounded(4).bg(t.raised).border(1).border_color(t.border)
-          .font_family(monoFont()).text_size(11).text_color(t.ansi2).child(p.text);
+        return div().px(3.5).rounded(3).bg(t.raised)
+          .font_family(monoFont()).text_size(11).text_color(t.ansi4).child(p.text);
       }
       if (p.kind === "bold") return div().font_semibold().text_color(t.foreground).child(p.text);
-      if (p.kind === "italic") return div().text_color(t.muted).child(p.text);
-      if (p.kind === "link") return div().text_color(t.accent).font_medium().child(p.text);
-      return div().text_color(t.foreground).child(p.text);
+      if (p.kind === "italic") return div().text_color(t.dim).child(p.text);
+      if (p.kind === "link") return div().text_color(t.accent).child(p.text);
+      return div().text_color(t.muted).child(p.text);
     }));
 }
 
@@ -479,16 +479,31 @@ export class DiffView {
   renderDocCard(file, fi, block, blockKey, repoComments, t, cx) {
     const p = block.parsed;
     const isHovered = this.hoveredCardKey === blockKey;
-    const barColor = block.diffKind === "added" ? t.ansi2
+    const rowBg = block.diffKind === "added" ? (t.ansi2 + "18")
+      : block.diffKind === "deleted" ? (t.ansi1 + "18")
+      : block.diffKind === "edited" ? (t.ansi3 + "10")
+      : "transparent";
+    const tintBg = block.diffKind === "added" ? (t.ansi2 + "12")
+      : block.diffKind === "deleted" ? (t.ansi1 + "12")
+      : block.diffKind === "edited" ? (t.ansi3 + "12")
+      : t.surface;
+    const accentBar = block.diffKind === "added" ? (t.ansi2 + "77")
+      : block.diffKind === "deleted" ? (t.ansi1 + "77")
+      : block.diffKind === "edited" ? (t.ansi3 + "77")
+      : t.border;
+    const sign = block.diffKind === "added" ? "+"
+      : block.diffKind === "deleted" ? "−"
+      : block.diffKind === "edited" ? "~"
+      : " ";
+    const signColor = block.diffKind === "added" ? t.ansi2
       : block.diffKind === "deleted" ? t.ansi1
       : block.diffKind === "edited" ? t.ansi3
-      : (t.solid ?? t.accent);
+      : t.dim;
 
-    const diffBadge = block.diffKind !== "context"
-      ? div().px(5).h(16).flex().items_center().rounded(4)
-          .bg(barColor + "24").text_size(10).font_medium().text_color(barColor)
-          .child(block.diffKind)
-      : null;
+    const firstRow = block.rawRows?.[0]?.row ?? {};
+    const leadMatch = String(firstRow.text ?? "").match(/^(\s*)/);
+    const indentCols = leadMatch ? leadMatch[1].replace(/\t/g, "    ").length : 0;
+    const indentPx = Math.round(indentCols * 7.2);
 
     const matchingComments = repoComments.filter(c =>
       c.file === file.path && c.side === block.side && c.startLine === block.startLine && c.endLine === block.endLine
@@ -505,65 +520,69 @@ export class DiffView {
 
     const tagSection = (title, items, color = t.accent) => {
       if (!items?.length) return null;
-      return v_flex().w_full().gap(3).pt(4)
-        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title))
-        .children(items.map(item => h_flex().w_full().gap(8).items_start().pl(6)
-          .when(Boolean(item.name), el => el.child(div().flex_none().font_family(monoFont()).text_size(11).font_medium().text_color(color).child(item.name)))
+      return v_flex().w_full().gap(2).pt(2)
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child(title))
+        .children(items.map(item => h_flex().w_full().gap(6).items_start().pl(6)
+          .when(Boolean(item.name), el => el.child(div().flex_none().font_family(monoFont()).text_size(11).text_color(color).child(item.name)))
           .child(div().flex_1().min_w(0).child(renderInlineDoc(item.desc ?? item, t)))));
     };
 
-    return v_flex().id(`doc-card-${fi}-${block.id}`).w_full().flex_none().my(4).gap(4)
-      .child(v_flex().relative().w_full().pl(14).pr(12).py(9).gap(6).rounded(8).overflow_hidden()
-        .bg(t.surface).border(1).border_color(isHovered ? t.accent + "88" : t.border)
-        .child(div().absolute().top(0).bottom(0).left(0).w(3).bg(barColor))
+    return v_flex().id(`doc-card-${fi}-${block.id}`).w_full().flex_none()
+      .child(h_flex().w_full().px(4).py(2).gap(4).items_start()
+        .when(rowBg !== "transparent", el => el.bg(rowBg))
         .on_hover((over, cx2) => {
           if (over) this.hoveredCardKey = blockKey;
           else if (this.hoveredCardKey === blockKey) this.hoveredCardKey = null;
           cx2.notify();
         })
-        .child(h_flex().w_full().gap(6).items_center()
-          .child(svg("mods/studio-review/icons/book.svg").size(12.5).text_color(barColor))
-          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(block.flavor === "kdoc" ? "KDoc" : "Javadoc"))
-          .when(Boolean(diffBadge), el => el.child(diffBadge))
-          .child(div().text_size(10.5).text_color(t.dim).child(lineRangeLabel(block)))
-          .child(div().flex_1())
-          .when(isHovered || matchingComments.length > 0, el => el.child(h_flex().gap(4).items_center()
-            .child(h_flex().id(`doc-raw-${fi}-${block.id}`).h(20).px(6).gap(4).items_center().rounded(4)
-              .bg(t.raised).border(1).border_color(t.border).text_size(10.5).text_color(t.muted)
-              .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-              .tooltip("Show raw diff for this block")
-              .on_mouse_down("left", stop).on_click((_e, cx2) => this.toggleBlockDoc(blockKey, true, cx2))
-              .child(svg("mods/studio-review/icons/code.svg").size(11)).child("Raw"))
-            .child(h_flex().id(`doc-cmt-${fi}-${block.id}`).h(20).px(6).gap(4).items_center().rounded(4)
-              .bg(matchingComments.length ? t.accent + "28" : t.raised)
-              .border(1).border_color(matchingComments.length ? t.accent : t.border)
-              .text_size(10.5).text_color(matchingComments.length ? t.accent : t.muted)
-              .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-              .tooltip("Add inline comment to doc block")
+        // Left gutter action slot (matches renderCodeRow w(22))
+        .child(h_flex().w(22).pt(3).flex_none().items_center().justify_center()
+          .when(isHovered || matchingComments.length > 0, el => el.child(
+            div().id(`doc-cmt-${fi}-${block.id}`).size(17).flex().items_center().justify_center().rounded(4)
+              .bg(matchingComments.length > 0 ? t.accent : t.raised)
+              .text_color(matchingComments.length > 0 ? t.accent_foreground : t.accent)
+              .text_size(10).font_semibold().cursor_pointer()
+              .tooltip(`Comment on ${lineRangeLabel(block)}`)
               .on_mouse_down("left", stop).on_click((_e, cx2) => this.openComposer(docAnchor, cx2))
-              .child(svg("mods/studio-review/icons/comment.svg").size(11))
-              .when(matchingComments.length > 0, e2 => e2.child(String(matchingComments.length)))))))
-        .when(p.tags.deprecated.length > 0, el => el.child(v_flex().p(7).rounded(6).bg(t.ansi3 + "1a").border(1).border_color(t.ansi3 + "55")
-          .child(div().text_size(10.5).font_semibold().text_color(t.ansi3).child("Deprecated"))
-          .children(p.tags.deprecated.map(d => renderInlineDoc(d, t)))))
-        .children(p.blocks.map(b => {
-          if (b.type === "paragraph") return renderInlineDoc(b.text, t);
-          if (b.type === "list") {
-            return v_flex().gap(2).pl(6).children(b.items.map(it => h_flex().gap(6).items_start()
-              .child(div().text_size(12).text_color(t.accent).child("•"))
-              .child(div().flex_1().min_w(0).child(renderInlineDoc(it, t)))));
-          }
-          if (b.type === "code") {
-            return v_flex().p(8).rounded(6).bg(t.canvas).border(1).border_color(t.border)
-              .font_family(monoFont()).text_size(11.5).text_color(t.foreground).child(b.code);
-          }
-          return null;
-        }))
-        .when(p.tags.params.length > 0, el => el.child(tagSection("Parameters", p.tags.params, t.accent)))
-        .when(p.tags.properties.length > 0, el => el.child(tagSection("Properties", p.tags.properties, t.accent)))
-        .when(p.tags.returns.length > 0, el => el.child(tagSection("Returns", p.tags.returns.map(r => ({ desc: r })), t.ansi2)))
-        .when(p.tags.throws.length > 0, el => el.child(tagSection("Throws", p.tags.throws, t.ansi1)))
-        .when(p.tags.see.length > 0, el => el.child(tagSection("See also", p.tags.see.map(s => ({ desc: s })), t.muted))))
+              .child(matchingComments.length > 0 ? String(matchingComments.length) : svg("mods/studio-review/icons/plus.svg").size(11)))))
+        // Line numbers (matches renderCodeRow w(36) + w(36) + w(14))
+        .child(div().w(36).pt(4).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(t.dim)
+          .child(firstRow.oldLine != null ? String(firstRow.oldLine) : ""))
+        .child(div().w(36).pt(4).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(t.dim)
+          .child(firstRow.newLine != null ? String(firstRow.newLine) : ""))
+        .child(div().w(14).pt(3).flex_none().text_center().font_family(monoFont()).text_size(12).text_color(signColor).child(sign))
+        // Inline rendered doc body aligned to code indentation
+        .child(div().flex_1().min_w(0).pl(indentPx).pr(8)
+          .child(h_flex().w_full().items_start().gap(6).px(10).py(4).rounded(5).bg(tintBg).border_l(2).border_color(accentBar)
+            .child(v_flex().flex_1().min_w(0).gap(3)
+              .when(p.tags.deprecated.length > 0, el => el.child(v_flex().px(6).py(3).rounded(4).bg(t.ansi3 + "18")
+                .child(div().text_size(10.5).font_semibold().text_color(t.ansi3).child("Deprecated"))
+                .children(p.tags.deprecated.map(d => renderInlineDoc(d, t)))))
+              .children(p.blocks.map(b => {
+                if (b.type === "paragraph") return renderInlineDoc(b.text, t);
+                if (b.type === "list") {
+                  return v_flex().gap(1).pl(6).children(b.items.map(it => h_flex().gap(5).items_start()
+                    .child(div().text_size(11.5).text_color(t.dim).child("•"))
+                    .child(div().flex_1().min_w(0).child(renderInlineDoc(it, t)))));
+                }
+                if (b.type === "code") {
+                  return v_flex().px(8).py(5).rounded(4).bg(t.canvas)
+                    .font_family(monoFont()).text_size(11.5).text_color(t.foreground).child(b.code);
+                }
+                return null;
+              }))
+              .when(p.tags.params.length > 0, el => el.child(tagSection("Parameters", p.tags.params, t.accent)))
+              .when(p.tags.properties.length > 0, el => el.child(tagSection("Properties", p.tags.properties, t.accent)))
+              .when(p.tags.returns.length > 0, el => el.child(tagSection("Returns", p.tags.returns.map(r => ({ desc: r })), t.ansi2)))
+              .when(p.tags.throws.length > 0, el => el.child(tagSection("Throws", p.tags.throws, t.ansi1)))
+              .when(p.tags.see.length > 0, el => el.child(tagSection("See also", p.tags.see.map(s => ({ desc: s })), t.muted))))
+            .when(isHovered, el => el.child(
+              h_flex().id(`doc-raw-${fi}-${block.id}`).h(18).px(5).gap(3).flex_none().items_center().rounded(4)
+                .bg(t.raised).text_size(10).text_color(t.dim)
+                .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+                .tooltip(`Show raw ${block.flavor === "kdoc" ? "KDoc" : "Javadoc"} (${lineRangeLabel(block)})`)
+                .on_mouse_down("left", stop).on_click((_e, cx2) => this.toggleBlockDoc(blockKey, true, cx2))
+                .child(svg("mods/studio-review/icons/code.svg").size(10.5)).child("Raw"))))))
       .children(this.renderCommentCards(matchingComments, `${file.group}:${file.path}`, blockKey, t, cx))
       .when(Boolean(composerHere), el => el.child(this.composer));
   }
