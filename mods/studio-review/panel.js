@@ -383,7 +383,7 @@ export class ReviewPanel {
     return h_flex()
       .id(`rev-br-${idx}`)
       .h(24)
-      .pl(6 + depth * 12)
+      .pl(6 + depth * 14)
       .pr(4)
       .gap(5)
       .rounded(6)
@@ -393,7 +393,8 @@ export class ReviewPanel {
       .cursor_pointer()
       .on_click((_e, cx) => this.toggleBranch(node.id, cx))
       .child(svg(`mods/studio-review/icons/chevron-${collapsed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
-      .child(svg(`mods/studio-review/icons/${iconName}.svg`).size(12).flex_none().text_color(iconColor))
+      .child(h_flex().size(14).flex_none().items_center().justify_center()
+        .child(svg(`mods/studio-review/icons/${iconName}.svg`).size(13).flex_none().text_color(iconColor)))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5)
         .when(node.kind === "module", e => e.font_semibold().text_color(t.foreground))
         .when(node.kind !== "module", e => e.text_color(t.muted))
@@ -418,13 +419,14 @@ export class ReviewPanel {
     const canAct = this.sourceMode === "working" && file.group !== "conflicts";
     const canEdit = file.status !== "D" && !file.binary;
 
-    return h_flex().id(`rev-f-${idx}`).h(24).pl(showDir ? 8 : 10 + depth * 12).pr(4).gap(5).rounded(6).flex_none().items_center()
+    return h_flex().id(`rev-f-${idx}`).h(24).pl(showDir ? 8 : 6 + depth * 14).pr(4).gap(5).rounded(6).flex_none().items_center()
       .when(selected, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
       .on_mouse_down("left", (e, cx) => {
         if (e.click_count >= 2) { cx.stop_propagation(); this.openFileDiff(file, true); }
       })
       .on_click((_e, cx) => { this.openFileDiff(file, false); cx.notify(); })
+      .when(!showDir, el => el.child(div().w(11).flex_none()))
       .child(h_flex().size(14).flex_none().items_center().justify_center().rounded(4)
         .bg(color + "22").text_color(color).text_size(10.5).font_semibold().child(meta.glyph))
       .child(h_flex().flex_1().min_w(0).items_center().gap(4)
