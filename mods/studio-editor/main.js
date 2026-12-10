@@ -920,31 +920,50 @@ export default class StudioEditor extends View {
           return div().id(`ed-dh-${i}`).w_full().flex_none().px(14).py(3).my(2)
             .bg(t.raised).font_family(mono).text_size(11).text_color(t.dim).child(row.text);
         }
-        const rowBg = row.kind === "+" ? (t.ansi2 + "18") : row.kind === "-" ? (t.ansi1 + "18") : "transparent";
-        const sign = row.kind === "+" ? "+" : row.kind === "-" ? "−" : " ";
-        const signColor = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
-        const textColor = row.kind === "+" ? t.foreground : row.kind === "-" ? t.muted : t.muted;
+        const isAdd = row.kind === "+";
+        const isDel = row.kind === "-";
+        const gutterBg = isAdd ? (t.ansi2 + "2c") : isDel ? (t.ansi1 + "2c") : t.chrome;
+        const gutterBar = isAdd ? t.ansi2 : isDel ? t.ansi1 : "transparent";
+        const numColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
+        const rowBg = isAdd ? (t.ansi2 + "18") : isDel ? (t.ansi1 + "1c") : "transparent";
+        const sign = isAdd ? "+" : isDel ? "−" : " ";
+        const textColor = isAdd || isDel ? t.foreground : t.muted;
         const targetLine = row.newLine ?? row.oldLine ?? 1;
+
         return h_flex()
           .id(`ed-dr-${i}`)
           .w_full()
-          .min_h(20)
-          .px(8)
-          .gap(6)
+          .min_h(21)
           .flex_none()
-          .items_center()
+          .items_stretch()
           .cursor_pointer()
           .when(rowBg !== "transparent", e => e.bg(rowBg))
           .hover(st => st.bg(t.hover))
           .tooltip(`Click to edit at line ${targetLine}`)
           .on_click((_e, cx2) => this.jumpToLineFromDiff(targetLine, cx2))
-          .child(div().w(38).flex_none().text_right().font_family(mono).text_size(11).text_color(t.dim)
-            .child(row.oldLine != null ? String(row.oldLine) : ""))
-          .child(div().w(38).flex_none().text_right().font_family(mono).text_size(11).text_color(t.dim)
-            .child(row.newLine != null ? String(row.newLine) : ""))
-          .child(div().w(14).flex_none().text_center().font_family(mono).text_size(12).text_color(signColor).child(sign))
-          .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().font_family(mono).text_size(fontSize).line_height("20px")
-            .text_color(textColor).child(row.text || " "));
+          // Colored line-number gutter (green for added, red for deleted)
+          .child(
+            h_flex()
+              .flex_none()
+              .pl(8)
+              .pr(6)
+              .gap(6)
+              .items_center()
+              .bg(gutterBg)
+              .border_l(2)
+              .border_color(gutterBar)
+              .child(div().w(36).flex_none().text_right().font_family(mono).text_size(11).text_color(numColor)
+                .child(row.oldLine != null ? String(row.oldLine) : ""))
+              .child(div().w(36).flex_none().text_right().font_family(mono).text_size(11).text_color(numColor)
+                .child(row.newLine != null ? String(row.newLine) : ""))
+              .child(div().w(12).flex_none().text_center().font_family(mono).text_size(12).font_semibold().text_color(numColor).child(sign))
+          )
+          // Full line content with tinted background
+          .child(
+            div().flex_1().min_w(0).pl(10).pr(12).overflow_hidden().whitespace_nowrap()
+              .font_family(mono).text_size(fontSize).line_height("21px")
+              .text_color(textColor).child(row.text || " ")
+          );
       }));
   }
 

@@ -527,32 +527,47 @@ export class DiffView {
           .child(div().flex_1().min_w(0).child(renderInlineDoc(item.desc ?? item, t)))));
     };
 
+    const gutterBg = block.diffKind === "added" ? (t.ansi2 + "2c")
+      : block.diffKind === "deleted" ? (t.ansi1 + "2c")
+      : block.diffKind === "edited" ? (t.ansi3 + "24")
+      : "transparent";
+    const gutterBar = block.diffKind === "added" ? t.ansi2
+      : block.diffKind === "deleted" ? t.ansi1
+      : block.diffKind === "edited" ? t.ansi3
+      : "transparent";
+    const numColor = block.diffKind === "added" ? t.ansi2
+      : block.diffKind === "deleted" ? t.ansi1
+      : block.diffKind === "edited" ? t.ansi3
+      : t.dim;
+
     return v_flex().id(`doc-card-${fi}-${block.id}`).w_full().flex_none()
-      .child(h_flex().w_full().px(4).py(2).gap(4).items_start()
+      .child(h_flex().w_full().items_stretch()
         .when(rowBg !== "transparent", el => el.bg(rowBg))
         .on_hover((over, cx2) => {
           if (over) this.hoveredCardKey = blockKey;
           else if (this.hoveredCardKey === blockKey) this.hoveredCardKey = null;
           cx2.notify();
         })
-        // Left gutter action slot (matches renderCodeRow w(22))
-        .child(h_flex().w(22).pt(3).flex_none().items_center().justify_center()
-          .when(isHovered || matchingComments.length > 0, el => el.child(
-            div().id(`doc-cmt-${fi}-${block.id}`).size(17).flex().items_center().justify_center().rounded(4)
-              .bg(matchingComments.length > 0 ? t.accent : t.raised)
-              .text_color(matchingComments.length > 0 ? t.accent_foreground : t.accent)
-              .text_size(10).font_semibold().cursor_pointer()
-              .tooltip(`Comment on ${lineRangeLabel(block)}`)
-              .on_mouse_down("left", stop).on_click((_e, cx2) => this.openComposer(docAnchor, cx2))
-              .child(matchingComments.length > 0 ? String(matchingComments.length) : svg("mods/studio-review/icons/plus.svg").size(11)))))
-        // Line numbers (matches renderCodeRow w(36) + w(36) + w(14))
-        .child(div().w(36).pt(4).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(t.dim)
-          .child(firstRow.oldLine != null ? String(firstRow.oldLine) : ""))
-        .child(div().w(36).pt(4).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(t.dim)
-          .child(firstRow.newLine != null ? String(firstRow.newLine) : ""))
-        .child(div().w(14).pt(3).flex_none().text_center().font_family(monoFont()).text_size(12).text_color(signColor).child(sign))
+        // Left gutter block (matches renderCodeRow 1:1)
+        .child(h_flex().flex_none().pl(4).pr(4).py(2).gap(4).items_start()
+          .when(gutterBg !== "transparent", el => el.bg(gutterBg))
+          .border_l(2).border_color(gutterBar)
+          .child(h_flex().w(22).pt(3).flex_none().items_center().justify_center()
+            .when(isHovered || matchingComments.length > 0, el => el.child(
+              div().id(`doc-cmt-${fi}-${block.id}`).size(17).flex().items_center().justify_center().rounded(4)
+                .bg(matchingComments.length > 0 ? t.accent : t.raised)
+                .text_color(matchingComments.length > 0 ? t.accent_foreground : t.accent)
+                .text_size(10).font_semibold().cursor_pointer()
+                .tooltip(`Comment on ${lineRangeLabel(block)}`)
+                .on_mouse_down("left", stop).on_click((_e, cx2) => this.openComposer(docAnchor, cx2))
+                .child(matchingComments.length > 0 ? String(matchingComments.length) : svg("mods/studio-review/icons/plus.svg").size(11)))))
+          .child(div().w(36).pt(4).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(numColor)
+            .child(firstRow.oldLine != null ? String(firstRow.oldLine) : ""))
+          .child(div().w(36).pt(4).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(numColor)
+            .child(firstRow.newLine != null ? String(firstRow.newLine) : ""))
+          .child(div().w(14).pt(3).flex_none().text_center().font_family(monoFont()).text_size(12).font_semibold().text_color(signColor).child(sign)))
         // Inline rendered doc body aligned to code indentation
-        .child(div().flex_1().min_w(0).pl(indentPx).pr(8)
+        .child(div().flex_1().min_w(0).py(2).pl(6 + indentPx).pr(8)
           .child(h_flex().w_full().items_start().gap(6).px(10).py(4).rounded(5).bg(tintBg).border_l(2).border_color(accentBar)
             .child(v_flex().flex_1().min_w(0).gap(3)
               .when(p.tags.deprecated.length > 0, el => el.child(v_flex().px(6).py(3).rounded(4).bg(t.ansi3 + "18")
@@ -593,10 +608,18 @@ export class DiffView {
     const rowKey = `${file.group}:${file.path}:${fi}:${idx}`;
     const hovered = this.hoveredRowKey === rowKey;
     const selected = this.rowSelected(file, row);
+    const isAdd = row.kind === "+";
+    const isDel = row.kind === "-";
     const rowBg = selected ? (t.accent + "28")
-      : row.kind === "+" ? (t.ansi2 + "18")
-      : row.kind === "-" ? (t.ansi1 + "18")
+      : isAdd ? (t.ansi2 + "18")
+      : isDel ? (t.ansi1 + "1c")
       : "transparent";
+    const gutterBg = selected ? (t.accent + "34")
+      : isAdd ? (t.ansi2 + "2c")
+      : isDel ? (t.ansi1 + "2c")
+      : "transparent";
+    const gutterBar = selected ? t.accent : isAdd ? t.ansi2 : isDel ? t.ansi1 : "transparent";
+    const numColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
 
     const lineComments = lineNum ? repoComments.filter(c => c.file === file.path && c.side === side && c.endLine === lineNum) : [];
     const totalHere = lineNum ? repoComments.filter(c => c.file === file.path && c.side === side && lineNum >= c.startLine && lineNum <= c.endLine).length : 0;
@@ -607,33 +630,35 @@ export class DiffView {
     };
     const composerHere = this.composingAnchor?.key === rowKey && this.composer;
     const tokens = tokenizeCode(row.text, file.path, t);
-    const sign = row.kind === "+" ? "+" : row.kind === "-" ? "−" : " ";
-    const signColor = row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+    const sign = isAdd ? "+" : isDel ? "−" : " ";
+    const signColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
 
     return v_flex().id(`diff-row-wrap-${fi}-${idx}`).w_full().flex_none()
-      .child(h_flex().id(`diff-row-${fi}-${idx}`).w_full().min_h(20).px(4).gap(4).items_center()
+      .child(h_flex().id(`diff-row-${fi}-${idx}`).w_full().min_h(20).items_stretch()
         .when(rowBg !== "transparent", el => el.bg(rowBg))
-        .when(selected, el => el.border_l(2).border_color(t.accent))
         .on_hover((over, cx2) => {
           if (over) this.hoveredRowKey = rowKey;
           else if (this.hoveredRowKey === rowKey) this.hoveredRowKey = null;
           cx2.notify();
         })
         .on_mouse_down("left", (e, cx2) => this.handleRowClick(file, row, Boolean(e.modifiers?.shift), cx2))
-        .child(h_flex().w(22).flex_none().items_center().justify_center()
-          .when(Boolean(lineNum) && (hovered || totalHere > 0), el => el.child(
-            div().id(`row-cmt-${fi}-${idx}`).size(17).flex().items_center().justify_center().rounded(4)
-              .bg(totalHere > 0 ? t.accent : t.raised).text_color(totalHere > 0 ? t.accent_foreground : t.accent)
-              .text_size(10).font_semibold().cursor_pointer()
-              .tooltip(selected && this.selRange?.endLine > this.selRange?.startLine ? `Comment on ${lineRangeLabel(this.selRange)}` : `Comment on line ${lineNum}`)
-              .on_mouse_down("left", stop).on_click((_e, cx2) => this.openComposer(anchorForRow(), cx2))
-              .child(totalHere > 0 ? String(totalHere) : svg("mods/studio-review/icons/plus.svg").size(11)))))
-        .child(div().w(36).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(t.dim)
-          .child(row.oldLine != null ? String(row.oldLine) : ""))
-        .child(div().w(36).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(t.dim)
-          .child(row.newLine != null ? String(row.newLine) : ""))
-        .child(div().w(14).flex_none().text_center().font_family(monoFont()).text_size(12).text_color(signColor).child(sign))
-        .child(h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().font_family(monoFont()).text_size(12).line_height("20px")
+        .child(h_flex().flex_none().pl(4).pr(4).gap(4).items_center()
+          .when(gutterBg !== "transparent", el => el.bg(gutterBg))
+          .border_l(2).border_color(gutterBar)
+          .child(h_flex().w(22).flex_none().items_center().justify_center()
+            .when(Boolean(lineNum) && (hovered || totalHere > 0), el => el.child(
+              div().id(`row-cmt-${fi}-${idx}`).size(17).flex().items_center().justify_center().rounded(4)
+                .bg(totalHere > 0 ? t.accent : t.raised).text_color(totalHere > 0 ? t.accent_foreground : t.accent)
+                .text_size(10).font_semibold().cursor_pointer()
+                .tooltip(selected && this.selRange?.endLine > this.selRange?.startLine ? `Comment on ${lineRangeLabel(this.selRange)}` : `Comment on line ${lineNum}`)
+                .on_mouse_down("left", stop).on_click((_e, cx2) => this.openComposer(anchorForRow(), cx2))
+                .child(totalHere > 0 ? String(totalHere) : svg("mods/studio-review/icons/plus.svg").size(11)))))
+          .child(div().w(36).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(numColor)
+            .child(row.oldLine != null ? String(row.oldLine) : ""))
+          .child(div().w(36).flex_none().text_right().font_family(monoFont()).text_size(11).text_color(numColor)
+            .child(row.newLine != null ? String(row.newLine) : ""))
+          .child(div().w(14).flex_none().text_center().font_family(monoFont()).text_size(12).font_semibold().text_color(signColor).child(sign)))
+        .child(h_flex().flex_1().min_w(0).pl(6).pr(8).overflow_hidden().whitespace_nowrap().font_family(monoFont()).text_size(12).line_height("20px")
           .children(tokens.map(tok => div().flex_none().text_color(tok.color).child(tok.text)))))
       .children(this.renderCommentCards(lineComments, `${file.group}:${file.path}`, rowKey, t, cx))
       .when(Boolean(composerHere), el => el.child(this.composer));
