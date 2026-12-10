@@ -30,6 +30,12 @@ export default class StudioUsage extends View {
     cx.notify();
   }
 
+  providerIcon(icon, tint, size, t) {
+    return tint
+      ? svg(icon).size(size).flex_none().text_color(t.foreground)
+      : image(icon).size(size).flex_none();
+  }
+
   pill(t, text, color, bgAlpha = "22") {
     return h_flex().flex_none().h(18).px(6).items_center().rounded(5)
       .bg(color + bgAlpha).text_color(color).text_size(10.5).font_medium()
@@ -146,7 +152,7 @@ export default class StudioUsage extends View {
       .bg(t.surface).border(1).border_color(t.border)
       .child(h_flex().w_full().gap(6).items_center()
         .child(h_flex().flex_1().min_w(0).gap(6).items_center()
-          .child(image(p.icon).size(16).flex_none())
+          .child(this.providerIcon(p.icon, Boolean(p.iconTint), 16, t))
           .child(div().flex_none().text_size(13).font_semibold().text_color(t.foreground).child(p.label))
           .when(Boolean(p.plan), el => el.child(h_flex().min_w(0).h(18).px(6).items_center().rounded(5)
             .bg(t.accent + "22").text_color(t.accent).text_size(10.5).font_medium().tooltip(p.plan)
@@ -177,10 +183,16 @@ export default class StudioUsage extends View {
       ? `${fmtTokens(s.contextTokens)} / ${fmtTokens(s.windowTokens)} (${Math.round(pct)}%)`
       : fmtTokens(s.contextTokens);
 
+    const sessIcon = s.agent === "agy"
+      ? this.providerIcon("icons/antigravity.svg", false, 13, t)
+      : s.agent === "grok"
+        ? this.providerIcon("icons/grok.svg", true, 13, t)
+        : this.providerIcon("icons/claude.svg", false, 13, t);
+
     return v_flex().id(`usage-sess-${s.paneId}`).w_full().flex_none().p(9).gap(6).rounded(8)
       .bg(t.raised).border(1).border_color(t.border)
       .child(h_flex().w_full().gap(6).items_center()
-        .child(image(s.agent === "agy" ? "icons/antigravity.svg" : "icons/claude.svg").size(13).flex_none())
+        .child(sessIcon)
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.label))
         .when(Boolean(s.model), el => el.child(h_flex().flex_none().h(18).px(7).items_center().rounded(5)
           .bg(t.accent + "1f").border(1).border_color(t.accent + "44")

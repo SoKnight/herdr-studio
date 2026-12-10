@@ -21,6 +21,7 @@ class UsageTests(unittest.TestCase):
             **base_env,
             "HERDR_STUDIO_USAGE_DIR": str(self.tmp / "state"),
             "HERDR_STUDIO_ISOLATION_CONFIG": str(self.tmp / "missing-isolation.json"),
+            "HERDR_STUDIO_GROK_AUTH_PATH": str(self.tmp / "missing-grok-auth.json"),
             "HERDR_TERMINAL": "t1",
         }
 
@@ -193,6 +194,145 @@ class UsageTests(unittest.TestCase):
         by_pane_leg = {s["paneId"]: s for s in json.loads(res_leg.stdout)["sessions"]}
         self.assertEqual(by_pane_leg["t20"]["contextTokens"], 90000)
         self.assertEqual(by_pane_leg["t21"]["contextTokens"], 45000)
+
+    def test_grok_hook_collect_throttle_and_hints(self):
+        now = int(time.time())
+        grok_env = {**self.env, "HC_TERMINAL_ID": "t30"}
+        grok_env.pop("HERDR_TERMINAL", None)
+        grok_payload = {
+            "session_id": "g-sess-1",
+            "model": {"id": "grok-4.5", "display_name": "Grok 4.5"},
+            "workspace": {"current_dir": "/tmp/demo-grok"},
+            "context_window": {
+                "context_window_size": 256000,
+                "context_tokens": 64000,
+                "used_percentage": 25,
+                "session_usage": {
+                    "input_tokens": 2000,
+                    "cache_creation_input_tokens": 3000,
+                    "cache_read_input_tokens": 45000,
+                },
+            },
+            "cost": {"total_cost_usd": 0.12},
+        }
+        r_hook = subprocess.run([str(HOOK), "grok"], input=json.dumps(grok_payload), text=True, capture_output=True, env=grok_env, check=True)
+        self.assertIn("Grok 4.5", r_hook.stdout)
+        self.assertIn("25%", r_hook.stdout)
+
+        # Without auth.json -> helpful grok login hint
+        r_noauth = subprocess.run([str(COLLECT), "--panes", "[]"], text=True, capture_output=True, env=self.env, check=True)
+        grok_noauth = {p["id"]: p for p in json.loads(r_noauth.stdout)["providers"]}["grok"]
+        self.assertEqual(grok_noauth["status"], "no-data")
+        self.assertIn("grok login", grok_noauth["hint"])
+        self.assertTrue(grok_noauth["iconTint"])
+
+        # Mock grok usage --json + counter file to verify 60s throttle & --force-grok
+        counter_file = self.tmp / "grok-poll-count.txt"
+        mock_grok = self.tmp / "mock-grok-usage"
+        mock_grok.write_text(
+            f"""#!/usr/bin/env python3
+import json, time
+from pathlib import Path
+cpath = Path({str(counter_file)!r})
+n = int(cpath.read_text()) + 1 if cpath.exists() else 1
+cpath.write_text(str(n))
+now_ms = int(time.time() * 1000)
+print(json.dumps({{
+    "planName": "SuperGrok",
+    "planUsage": {{"period": "weekly", "usedPercent": 40.0 + n, "resetsAtMs": now_ms + 3600_000}},
+    "payAsYouGo": {{"mode": "limited", "usedCents": 250, "limitCents": 1000}},
+}}))
+""",
+            encoding="utf-8",
+        )
+        mock_grok.chmod(0o755)
+
+        mock_ctl = self.tmp / "mock-proxy-ctl"
+        mock_ctl.write_text(
+            '#!/usr/bin/env python3\nimport json\nprint(json.dumps({"available": True, "groups": [{"name": "xAI • Grok", "now": "FI-01", "items": [{"name": "FI-01", "delay": 31}]}]}))\n',
+            encoding="utf-8",
+        )
+        mock_ctl.chmod(0o755)
+        iso_cfg = self.tmp / "isolation.json"
+        iso_cfg.write_text(json.dumps({
+            "statusCommand": [str(mock_ctl)],
+            "providers": {"grok": {"profile": "FI", "tz": "Europe/Helsinki", "group": "xAI • Grok"}},
+        }), encoding="utf-8")
+
+        env_live = {
+            **self.env,
+            "HERDR_STUDIO_GROK_USAGE_CMD": str(mock_grok),
+            "HERDR_STUDIO_ISOLATION_CONFIG": str(iso_cfg),
+        }
+        panes = json.dumps([
+            {"paneId": "t30", "agent": "grok-build", "label": "Grok Tab", "cwd": "/tmp/demo-grok"},
+        ])
+        r1 = subprocess.run([str(COLLECT), "--panes", panes], text=True, capture_output=True, env=env_live, check=True)
+        rep1 = json.loads(r1.stdout)
+        grok_p1 = {p["id"]: p for p in rep1["providers"]}["grok"]
+        self.assertEqual(grok_p1["status"], "ok")
+        self.assertEqual(grok_p1["plan"], "SuperGrok")
+        self.assertEqual(grok_p1["isolation"]["node"], "FI-01")
+        win_map = {w["key"]: w for w in grok_p1["windows"]}
+        self.assertAlmostEqual(win_map["weekly"]["usedPct"], 41.0)
+        self.assertAlmostEqual(win_map["payg"]["usedPct"], 25.0)
+        self.assertEqual(len(rep1["sessions"]), 1)
+        self.assertEqual(rep1["sessions"][0]["agent"], "grok")
+        self.assertEqual(rep1["sessions"][0]["contextTokens"], 64000)
+        self.assertAlmostEqual(rep1["sessions"][0]["cacheHitPct"], 90.0)
+
+        # Second call within 60s uses cached limits without re-running mock_grok
+        r2 = subprocess.run([str(COLLECT), "--panes", "[]"], text=True, capture_output=True, env=env_live, check=True)
+        grok_p2 = {p["id"]: p for p in json.loads(r2.stdout)["providers"]}["grok"]
+        self.assertEqual(int(counter_file.read_text()), 1)
+        self.assertAlmostEqual(grok_p2["windows"][0]["usedPct"], 41.0)
+
+        # --force-grok bypasses 60s cache TTL
+        r3 = subprocess.run([str(COLLECT), "--force-grok", "--panes", "[]"], text=True, capture_output=True, env=env_live, check=True)
+        grok_p3 = {p["id"]: p for p in json.loads(r3.stdout)["providers"]}["grok"]
+        self.assertEqual(int(counter_file.read_text()), 2)
+        self.assertAlmostEqual(grok_p3["windows"][0]["usedPct"], 42.0)
+
+        # Team-managed response renders informative note
+        team_dir = self.tmp / "team-state"
+        mock_team = self.tmp / "mock-grok-team"
+        mock_team.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"kind": "managedByTeam"}))\n', encoding="utf-8")
+        mock_team.chmod(0o755)
+        env_team = {**self.env, "HERDR_STUDIO_USAGE_DIR": str(team_dir), "HERDR_STUDIO_GROK_USAGE_CMD": str(mock_team)}
+        r4 = subprocess.run([str(COLLECT), "--force-grok", "--panes", "[]"], text=True, capture_output=True, env=env_team, check=True)
+        grok_p4 = {p["id"]: p for p in json.loads(r4.stdout)["providers"]}["grok"]
+        self.assertEqual(grok_p4["status"], "no-data")
+        self.assertEqual(grok_p4["hint"], "Usage limits are managed by your team.")
+
+    def test_claude_plan_resolution_from_oauth_and_credentials(self):
+        fake_home = self.tmp / "home1"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        (fake_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "dev@example.com",
+                "billingType": "stripe_subscription",
+                "organizationType": "claude_max",
+                "organizationRateLimitTier": "default_claude_max_5x",
+            }
+        }), encoding="utf-8")
+        env1 = {**self.env, "HOME": str(fake_home)}
+        r1 = subprocess.run([str(COLLECT), "--panes", "[]"], text=True, capture_output=True, env=env1, check=True)
+        claude1 = {p["id"]: p for p in json.loads(r1.stdout)["providers"]}["claude"]
+        self.assertEqual(claude1["identity"], "dev@example.com")
+        self.assertEqual(claude1["plan"], "Max 5x")
+
+        fake_home2 = self.tmp / "home2"
+        (fake_home2 / ".claude").mkdir(parents=True, exist_ok=True)
+        (fake_home2 / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "pro@example.com"}
+        }), encoding="utf-8")
+        (fake_home2 / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"subscriptionType": "pro"}
+        }), encoding="utf-8")
+        env2 = {**self.env, "HOME": str(fake_home2)}
+        r2 = subprocess.run([str(COLLECT), "--panes", "[]"], text=True, capture_output=True, env=env2, check=True)
+        claude2 = {p["id"]: p for p in json.loads(r2.stdout)["providers"]}["claude"]
+        self.assertEqual(claude2["plan"], "Pro")
 
 
 if __name__ == "__main__":

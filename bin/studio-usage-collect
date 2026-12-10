@@ -8,15 +8,23 @@ and optional ~/.config/herdr-studio/isolation.json. Never calls external APIs.
 import argparse
 import json
 import os
+import re
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "herdr-studio" / "usage"
 DEFAULT_ISOLATION_CFG = Path.home() / ".config" / "herdr-studio" / "isolation.json"
 STALE_THRESHOLD_MS = 30 * 60 * 1000
 MAX_SESSION_AGE_MS = 24 * 3600 * 1000
+MAX_HISTORY_POINTS = 300
+MAX_HISTORY_AGE_MS = 72 * 3600 * 1000
+GROK_POLL_INTERVAL_MS = 60 * 1000
 ALERT_THRESHOLDS = (20, 10, 5)
 
 AGY_WINDOW_META = {
@@ -42,6 +50,88 @@ def read_json(path: Path, default=None):
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return default
+
+
+def atomic_write_json(path: Path, payload: dict | list, compact: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if compact:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    else:
+        raw = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def parse_epoch_ms(val) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if num <= 0:
+            return None
+        return int(num * 1000) if num < 10_000_000_000 else int(num)
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        if text.isdigit():
+            return parse_epoch_ms(int(text))
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ms = int(dt.timestamp() * 1000)
+            return ms if ms > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def append_history(history_path: Path, now_ms: int, windows: dict) -> None:
+    """Appends a compact limit snapshot for burn-rate pace estimation."""
+    if not windows:
+        return
+    points = read_json(history_path, [])
+    if not isinstance(points, list):
+        points = []
+    cutoff = now_ms - MAX_HISTORY_AGE_MS
+    points = [p for p in points if isinstance(p, dict) and (p.get("ts_ms") or 0) >= cutoff]
+
+    compact_windows = {
+        k: {"used_pct": round(float(v["used_pct"]), 2), "resets_at_ms": v.get("resets_at_ms")}
+        for k, v in windows.items()
+        if v.get("used_pct") is not None
+    }
+    if not compact_windows:
+        return
+
+    should_append = True
+    if points:
+        last = points[-1]
+        dt = now_ms - (last.get("ts_ms") or 0)
+        last_w = last.get("windows") or {}
+        changed = any(
+            abs((last_w.get(k, {}).get("used_pct") or -999) - v["used_pct"]) >= 0.1
+            or last_w.get(k, {}).get("resets_at_ms") != v.get("resets_at_ms")
+            for k, v in compact_windows.items()
+        )
+        if dt < 15_000 and not changed:
+            should_append = False
+
+    if should_append:
+        points.append({"ts_ms": now_ms, "windows": compact_windows})
+        if len(points) > MAX_HISTORY_POINTS:
+            points = points[-MAX_HISTORY_POINTS:]
+        atomic_write_json(history_path, points, compact=True)
 
 
 def fmt_tokens(n: int | float | None) -> str:
@@ -138,9 +228,9 @@ def compute_window_metrics(raw_w: dict, history: list, now_ms: int) -> dict:
 def read_optional_isolation(skip_isolation: bool) -> dict:
     """
     Reads optional ~/.config/herdr-studio/isolation.json and queries statusCommand if present.
-    Returns { "claude": null, "agy": null } when unconfigured.
+    Returns { "claude": null, "agy": null, "grok": null } when unconfigured.
     """
-    none_map = {"claude": None, "agy": None}
+    none_map = {"claude": None, "agy": None, "grok": None}
     if skip_isolation:
         return none_map
     cfg_path = isolation_cfg_path()
@@ -172,7 +262,7 @@ def read_optional_isolation(skip_isolation: bool) -> dict:
             up_global = False
 
     out = {}
-    for pid in ("claude", "agy"):
+    for pid in ("claude", "agy", "grok"):
         pcfg = providers_cfg.get(pid)
         if not isinstance(pcfg, dict):
             out[pid] = None
@@ -195,6 +285,59 @@ def read_optional_isolation(skip_isolation: bool) -> dict:
     return out
 
 
+def resolve_claude_plan(claude_json: dict, creds_json: dict | None = None) -> str:
+    oauth = claude_json.get("oauthAccount") if isinstance(claude_json.get("oauthAccount"), dict) else {}
+    creds_oauth = (
+        creds_json.get("claudeAiOauth")
+        if isinstance(creds_json, dict) and isinstance(creds_json.get("claudeAiOauth"), dict)
+        else {}
+    )
+
+    for raw_tier in (
+        oauth.get("userRateLimitTier"),
+        oauth.get("organizationRateLimitTier"),
+        creds_oauth.get("rateLimitTier"),
+        oauth.get("seatTier"),
+    ):
+        if not isinstance(raw_tier, str) or not raw_tier.strip():
+            continue
+        low = raw_tier.strip().lower()
+        m = re.search(r"max[_-]?(\d+x)", low)
+        if m:
+            return f"Max {m.group(1)}"
+        if "max" in low:
+            return "Max"
+        if "pro" in low:
+            return "Pro"
+        if "team" in low:
+            return "Team"
+        if "enterprise" in low:
+            return "Enterprise"
+
+    for raw_sub in (
+        oauth.get("organizationType"),
+        creds_oauth.get("subscriptionType"),
+        claude_json.get("subscriptionType"),
+    ):
+        if not isinstance(raw_sub, str) or not raw_sub.strip():
+            continue
+        norm = raw_sub.strip().lower()
+        for prefix in ("claude_", "claude-"):
+            if norm.startswith(prefix):
+                norm = norm[len(prefix):]
+        if norm in ("stripe_subscription", "none"):
+            continue
+        if norm in ("max", "pro", "team", "enterprise"):
+            return norm.capitalize()
+        return norm.replace("_", " ").title()
+
+    billing = claude_json.get("billingType")
+    if isinstance(billing, str) and billing.strip() and billing.strip().lower() != "stripe_subscription":
+        return billing.strip().capitalize()
+
+    return ""
+
+
 def collect_claude_provider(root: Path, isolation: dict | None, now_ms: int) -> dict:
     cdir = root / "claude"
     limits = read_json(cdir / "limits.json", {}) or {}
@@ -202,13 +345,13 @@ def collect_claude_provider(root: Path, isolation: dict | None, now_ms: int) -> 
     claude_json = read_json(Path.home() / ".claude.json", {}) or {}
 
     identity = ""
-    plan = ""
     oauth = claude_json.get("oauthAccount") or {}
     if isinstance(oauth, dict):
         identity = str(oauth.get("emailAddress") or "")
-    sub_type = claude_json.get("subscriptionType") or claude_json.get("billingType")
-    if isinstance(sub_type, str) and sub_type:
-        plan = sub_type.capitalize()
+    plan = resolve_claude_plan(claude_json)
+    if not plan:
+        creds_json = read_json(Path.home() / ".claude" / ".credentials.json", {}) or {}
+        plan = resolve_claude_plan(claude_json, creds_json)
 
     windows_map = dict(limits.get("windows") or {})
     updated_at_ms = limits.get("updated_at_ms") or 0
@@ -227,6 +370,16 @@ def collect_claude_provider(root: Path, isolation: dict | None, now_ms: int) -> 
                     "resets_at_ms": w.get("resets_at") * 1000 if w.get("resets_at") else None,
                     "window_minutes": w_min,
                 }
+
+    if "7d" in windows_map and "5h" not in windows_map:
+        # Claude Code omits five_hour right after a 5h reset; show it as fresh (100% left / ready)
+        windows_map["5h"] = {
+            "key": "5h",
+            "label": "5h",
+            "used_pct": 0.0,
+            "resets_at_ms": None,
+            "window_minutes": 300,
+        }
 
     windows = []
     for k in ("5h", "7d"):
@@ -322,6 +475,205 @@ def collect_agy_provider(root: Path, isolation: dict | None, now_ms: int) -> dic
     }
 
 
+def parse_grok_usage_payload(payload: dict, now_ms: int) -> dict:
+    body = payload.get("ok") if isinstance(payload.get("ok"), dict) else payload
+    if isinstance(body.get("summary"), dict):
+        body = body["summary"]
+
+    plan = str(body.get("planName") or body.get("plan_name") or body.get("plan") or "")
+    identity = str(body.get("email") or body.get("identity") or "")
+
+    status_tag = str(body.get("status") or body.get("kind") or body.get("type") or "").strip().lower()
+    note = ""
+    if "managedbyteam" in status_tag or "managed_by_team" in status_tag or body.get("managedByTeam") is True:
+        note = "Usage limits are managed by your team."
+    elif "apikey" in status_tag or "api_key" in status_tag or body.get("apiKey") is True:
+        note = "Authenticated with xAI API key (pay-per-token)."
+    elif "modelendpoint" in status_tag or "model_endpoint" in status_tag or body.get("modelEndpoint") is True:
+        note = "Custom model endpoint (no plan limits)."
+    elif "selfmetered" in status_tag or "self_metered" in status_tag or body.get("selfMetered") is True:
+        note = "Self-metered deployment."
+    elif "nobillingdata" in status_tag or "no_billing_data" in status_tag or body.get("noBillingData") is True:
+        note = "No billing data available yet."
+
+    windows = {}
+    plan_obj = body.get("planUsage") or body.get("included") or body.get("plan_usage")
+    if not isinstance(plan_obj, dict):
+        plan_obj = body
+
+    used_pct = None
+    for k in ("usedPercent", "used_percent", "used_pct"):
+        if plan_obj.get(k) is not None:
+            used_pct = float(plan_obj[k])
+            break
+
+    period_raw = str(plan_obj.get("period") or body.get("period") or "weekly").lower()
+    resets_at_ms = parse_epoch_ms(
+        plan_obj.get("resetsAtMs")
+        or plan_obj.get("resets_at_ms")
+        or plan_obj.get("resetsAt")
+        or body.get("resetsAtMs")
+        or body.get("billingPeriodEnd")
+    )
+
+    if used_pct is not None:
+        if "month" in period_raw:
+            w_key, w_label, w_min = "monthly", "30d", 43200
+        elif "5h" in period_raw or "hour" in period_raw:
+            w_key, w_label, w_min = "5h", "5h", 300
+        else:
+            w_key, w_label, w_min = "weekly", "7d", 10080
+        windows[w_key] = {
+            "key": w_key,
+            "label": w_label,
+            "used_pct": max(0.0, min(100.0, used_pct)),
+            "resets_at_ms": resets_at_ms,
+            "window_minutes": w_min,
+        }
+
+    payg = body.get("payAsYouGo") or body.get("onDemand") or body.get("on_demand")
+    if isinstance(payg, dict):
+        lim_obj = payg.get("limited") if isinstance(payg.get("limited"), dict) else None
+        if lim_obj is None:
+            mode = str(payg.get("mode") or "").lower()
+            if mode in ("", "limited", "fixed"):
+                lim_obj = payg
+        if isinstance(lim_obj, dict):
+            used_cents = lim_obj.get("usedCents") if lim_obj.get("usedCents") is not None else lim_obj.get("used_cents")
+            limit_cents = lim_obj.get("limitCents") if lim_obj.get("limitCents") is not None else lim_obj.get("limit_cents")
+            if limit_cents is not None and float(limit_cents) > 0 and used_cents is not None:
+                windows["payg"] = {
+                    "key": "payg",
+                    "label": "PayG",
+                    "used_pct": max(0.0, min(100.0, float(used_cents) / float(limit_cents) * 100.0)),
+                    "resets_at_ms": resets_at_ms,
+                    "window_minutes": 43200,
+                }
+
+    return {
+        "provider": "grok",
+        "source": "grok usage",
+        "identity": identity,
+        "plan": plan,
+        "note": note,
+        "updated_at_ms": now_ms,
+        "windows": windows,
+    }
+
+
+def poll_grok_limits(gdir: Path, now_ms: int, force: bool, skip: bool) -> dict | None:
+    if skip:
+        return None
+
+    custom_cmd = os.environ.get("HERDR_STUDIO_GROK_USAGE_CMD", "").strip()
+    if custom_cmd:
+        if custom_cmd.startswith("["):
+            cmd = [str(x) for x in json.loads(custom_cmd)]
+        else:
+            cmd = [custom_cmd]
+    else:
+        auth_path = Path(
+            os.environ.get("HERDR_STUDIO_GROK_AUTH_PATH", str(Path.home() / ".grok" / "auth.json"))
+        ).expanduser()
+        if not auth_path.is_file():
+            return {"not_signed_in": True}
+        local_grok = Path.home() / ".local" / "bin" / "grok"
+        grok_bin = str(local_grok) if os.access(local_grok, os.X_OK) else shutil.which("grok")
+        if not grok_bin:
+            return None
+        cmd = [grok_bin, "usage", "--json"]
+
+    poll_path = gdir / "poll.json"
+    if not force:
+        prev_poll = read_json(poll_path, {}) or {}
+        if now_ms - int(prev_poll.get("last_poll_ms") or 0) < GROK_POLL_INTERVAL_MS:
+            return None
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4.0)
+    except Exception as exc:
+        atomic_write_json(poll_path, {"last_poll_ms": now_ms, "rc": -1, "error": str(exc)}, compact=True)
+        return {"error": str(exc)}
+
+    err_text = (proc.stderr or "").strip()
+    atomic_write_json(poll_path, {"last_poll_ms": now_ms, "rc": proc.returncode, "error": err_text[:200]}, compact=True)
+
+    if proc.returncode != 0:
+        if "not signed in" in err_text.lower():
+            return {"not_signed_in": True}
+        return {"error": err_text or f"grok usage exited {proc.returncode}"}
+
+    try:
+        payload = json.loads(proc.stdout)
+        if not isinstance(payload, dict):
+            return {"error": "Invalid JSON object from grok usage"}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+    limits_doc = parse_grok_usage_payload(payload, now_ms)
+    atomic_write_json(gdir / "limits.json", limits_doc)
+    if limits_doc["windows"]:
+        append_history(gdir / "history.json", now_ms, limits_doc["windows"])
+    return limits_doc
+
+
+def collect_grok_provider(
+    root: Path,
+    isolation: dict | None,
+    now_ms: int,
+    force_poll: bool,
+    skip_poll: bool,
+) -> dict:
+    gdir = root / "grok"
+    poll_state = poll_grok_limits(gdir, now_ms, force_poll, skip_poll)
+    limits = read_json(gdir / "limits.json", {}) or {}
+    history = read_json(gdir / "history.json", []) or []
+
+    windows_map = dict(limits.get("windows") or {})
+    updated_at_ms = limits.get("updated_at_ms") or 0
+    identity = str(limits.get("identity") or "")
+    plan = str(limits.get("plan") or "")
+    source = str(limits.get("source") or "grok usage")
+    note = str(limits.get("note") or "")
+
+    windows = []
+    preferred = ["5h", "weekly", "monthly", "payg"]
+    ordered_keys = [k for k in preferred if k in windows_map] + [k for k in windows_map if k not in preferred]
+    for k in ordered_keys:
+        windows.append(compute_window_metrics(windows_map[k], history, now_ms))
+
+    if not windows:
+        status = "no-data"
+        stale_min = None
+        if note:
+            hint = note
+        elif poll_state and poll_state.get("not_signed_in"):
+            hint = "Run `grok login` to sign in and show usage limits"
+        else:
+            hint = "Waiting for `grok usage --json` data"
+    else:
+        age_ms = max(0, now_ms - updated_at_ms) if updated_at_ms else 0
+        stale_min = int(age_ms / 60_000) if updated_at_ms else None
+        status = "stale" if (updated_at_ms and age_ms > STALE_THRESHOLD_MS) else "ok"
+        hint = ""
+
+    return {
+        "id": "grok",
+        "label": "Grok",
+        "icon": "icons/grok.svg",
+        "iconTint": True,
+        "status": status,
+        "source": source if windows else "none",
+        "identity": identity,
+        "plan": plan,
+        "updatedAtMs": updated_at_ms or None,
+        "staleMinutes": stale_min,
+        "windows": windows,
+        "isolation": isolation,
+        "hint": hint,
+    }
+
+
 def read_claude_transcript_stats(transcript_path: Path) -> dict | None:
     """Reads the tail of a Claude JSONL transcript for cumulative cache hit rate and context."""
     if not transcript_path.is_file():
@@ -397,12 +749,110 @@ def normalize_agent_id(raw: str) -> str:
         return "claude"
     if val in ("agy", "antigravity", "antigravity-cli"):
         return "agy"
+    if val in ("grok", "grok-build", "gork"):
+        return "grok"
     return val
 
 
+def _clean_chat_title(raw: str, max_len: int = 72) -> str:
+    s = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not s:
+        return ""
+    return s[: max_len - 1].rstrip() + "…" if len(s) > max_len else s
+
+
+def resolve_agy_chat_title(session_id: str) -> str:
+    if not session_id or session_id.startswith("anon-"):
+        return ""
+    base = Path.home() / ".gemini" / "antigravity-cli"
+    ann = base / "annotations" / f"{session_id}.pbtxt"
+    if ann.is_file():
+        try:
+            m = re.search(r'title\s*:\s*"((?:[^"\\]|\\.)*)"', ann.read_text(encoding="utf-8", errors="ignore"))
+            if m:
+                title = bytes(m.group(1), "utf-8").decode("unicode_escape", errors="ignore")
+                cleaned = _clean_chat_title(title)
+                if cleaned:
+                    return cleaned
+        except Exception:
+            pass
+    db = base / "conversation_summaries.db"
+    if db.is_file():
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.3)
+            try:
+                row = con.execute(
+                    "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if row and row[0]:
+                    return _clean_chat_title(row[0])
+            finally:
+                con.close()
+        except Exception:
+            pass
+    return ""
+
+
+def resolve_claude_chat_title(transcript_path: str) -> str:
+    if not transcript_path:
+        return ""
+    p = Path(transcript_path)
+    if not p.is_file():
+        return ""
+    custom_title = ""
+    first_user = ""
+    try:
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for idx, line in enumerate(f):
+                if idx > 400 and first_user:
+                    if '"custom-title"' not in line and '"summary"' not in line:
+                        continue
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                rtype = rec.get("type")
+                if rtype == "custom-title" and rec.get("customTitle"):
+                    custom_title = str(rec["customTitle"])
+                elif rtype == "summary" and rec.get("summary"):
+                    custom_title = str(rec["summary"])
+                elif not first_user and rtype == "user":
+                    msg = rec.get("message") or {}
+                    content = msg.get("content")
+                    text = ""
+                    if isinstance(content, str):
+                        text = content
+                    elif isinstance(content, list):
+                        for item in content:
+                            if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+                                text = str(item["text"])
+                                break
+                    text = text.strip()
+                    if text and not text.startswith("<") and not text.startswith("/"):
+                        first_user = text
+    except Exception:
+        pass
+    return _clean_chat_title(custom_title or first_user)
+
+
+def resolve_session_chat_title(agent: str, matched: dict) -> str:
+    if agent == "agy":
+        return resolve_agy_chat_title(str(matched.get("session_id") or ""))
+    if agent == "claude":
+        return resolve_claude_chat_title(str(matched.get("transcript_path") or ""))
+    return _clean_chat_title(str(matched.get("title") or ""))
+
+
 def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
-    claude_sessions = load_sessions(root / "claude", now_ms)
-    agy_sessions = load_sessions(root / "agy", now_ms)
+    pools = {
+        "claude": load_sessions(root / "claude", now_ms),
+        "agy": load_sessions(root / "agy", now_ms),
+        "grok": load_sessions(root / "grok", now_ms),
+    }
 
     entries = []
     for idx, p in enumerate(panes):
@@ -410,7 +860,7 @@ def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
             continue
         pane_id = str(p.get("paneId") or "")
         agent = normalize_agent_id(str(p.get("agent") or ""))
-        if agent not in ("claude", "agy") or not pane_id:
+        if agent not in ("claude", "agy", "grok") or not pane_id:
             continue
         entries.append((idx, p, pane_id, pane_id.split("/")[-1], agent, str(p.get("cwd") or "")))
 
@@ -419,7 +869,7 @@ def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
 
     # Pass 1: exact terminal ID match (prefer candidates with non-zero context tokens)
     for idx, _p, _pane_id, bare_id, agent, _cwd in entries:
-        pool = claude_sessions if agent == "claude" else agy_sessions
+        pool = pools[agent]
         exact = [s for s in pool if (s.get("herdr_terminal") or "").strip() == bare_id]
         if not exact:
             continue
@@ -431,7 +881,7 @@ def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
     for idx, _p, _pane_id, _bare_id, agent, cwd in entries:
         if idx in matched_by_idx or not cwd:
             continue
-        pool = claude_sessions if agent == "claude" else agy_sessions
+        pool = pools[agent]
         cands = [
             s for s in pool
             if s.get("cwd") == cwd
@@ -495,10 +945,13 @@ def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
         elif ctx_tokens:
             ctx_short = f"⛁ {fmt_tokens(ctx_tokens)}"
 
+        chat_title = resolve_session_chat_title(agent, matched)
+
         out.append({
             "paneId": pane_id,
             "agent": agent,
             "label": str(p.get("label") or agent),
+            "chatTitle": chat_title,
             "model": model,
             "contextTokens": ctx_tokens,
             "windowTokens": win_tokens,
@@ -566,6 +1019,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Collect agent usage metrics for Herdr Studio")
     parser.add_argument("--panes", default="[]", help="JSON array of open agent panes")
     parser.add_argument("--no-isolation", action="store_true", help="Skip optional isolation.json statusCommand")
+    parser.add_argument("--no-grok-poll", action="store_true", help="Skip live grok usage --json polling")
+    parser.add_argument("--force-grok", action="store_true", help="Bypass 60s cache TTL for grok usage --json")
     args = parser.parse_args()
 
     try:
@@ -582,6 +1037,7 @@ def main() -> int:
     providers = [
         collect_claude_provider(root, iso["claude"], now_ms),
         collect_agy_provider(root, iso["agy"], now_ms),
+        collect_grok_provider(root, iso["grok"], now_ms, args.force_grok, args.no_grok_poll),
     ]
     sessions = collect_sessions(root, panes, now_ms)
     summary = build_summary(providers)

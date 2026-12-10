@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local statusLine hook for Claude Code and Antigravity CLI (agy).
+Local statusLine hook for Claude Code, Antigravity CLI (agy), and Grok Build (grok).
 Reads JSON from stdin, atomically stores context, prompt-cache, and rate-limit
 snapshots under ~/.local/state/herdr-studio/usage (or $HERDR_STUDIO_USAGE_DIR),
 and prints a Catppuccin Mocha TrueColor statusLine to stdout without network I/O.
@@ -399,9 +399,63 @@ def handle_agy(data: dict, root: Path, now_ms: int) -> str:
     return format_statusline(model, used_pct, ctx_tokens, ctx_size, turn_cache_hit)
 
 
+def handle_grok(data: dict, root: Path, now_ms: int) -> str:
+    gdir = root / "grok"
+    sid = sanitize_id(str(data.get("session_id") or ""), f"anon-{os.getppid()}")
+    sess_path = gdir / "sessions" / f"{sid}.json"
+    prev = read_json(sess_path, {})
+
+    ws = data.get("workspace") or {}
+    cwd = str(ws.get("current_dir") or data.get("cwd") or "")
+    model_obj = data.get("model") or {}
+    model = str(model_obj.get("display_name") or model_obj.get("id") or "")
+
+    cw = data.get("context_window") or {}
+    ctx_size = cw.get("context_window_size")
+    used_pct = cw.get("used_percentage")
+    raw_ctx_tokens = cw.get("context_tokens")
+
+    if raw_ctx_tokens is not None:
+        ctx_tokens = int(raw_ctx_tokens)
+    elif used_pct is not None and ctx_size:
+        ctx_tokens = int(round(float(used_pct) / 100.0 * float(ctx_size)))
+    else:
+        ctx_tokens = 0
+
+    if used_pct is None and ctx_size and ctx_size > 0 and raw_ctx_tokens is not None:
+        used_pct = round(ctx_tokens / float(ctx_size) * 100.0, 1)
+
+    su = cw.get("session_usage") or {}
+    u_in = int(su.get("input_tokens") or 0)
+    u_cr = int(su.get("cache_creation_input_tokens") or 0)
+    u_rd = int(su.get("cache_read_input_tokens") or 0)
+    denom = u_in + u_cr + u_rd
+    if denom > 0:
+        turn_cache_hit = round(u_rd / denom * 100.0, 1)
+    else:
+        turn_cache_hit = prev.get("turn_cache_hit_pct")
+
+    session_doc = {
+        "provider": "grok",
+        "session_id": str(data.get("session_id") or sid),
+        "cwd": cwd,
+        "model": model,
+        "context_tokens": ctx_tokens,
+        "window_tokens": int(ctx_size) if ctx_size else None,
+        "context_pct": round(float(used_pct), 1) if used_pct is not None else None,
+        "turn_cache_hit_pct": turn_cache_hit,
+        "cost_usd": (data.get("cost") or {}).get("total_cost_usd"),
+        "updated_at_ms": now_ms,
+        **env_context(),
+    }
+    atomic_write_json(sess_path, session_doc)
+
+    return format_statusline(model, used_pct, ctx_tokens, ctx_size, turn_cache_hit)
+
+
 def main() -> int:
     mode = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
-    if mode not in ("claude", "agy"):
+    if mode not in ("claude", "agy", "grok"):
         return 0
     raw = sys.stdin.read()
     if not raw.strip():
@@ -416,7 +470,12 @@ def main() -> int:
     now_ms = int(time.time() * 1000)
     root = state_root()
     try:
-        line = handle_claude(data, root, now_ms) if mode == "claude" else handle_agy(data, root, now_ms)
+        if mode == "claude":
+            line = handle_claude(data, root, now_ms)
+        elif mode == "agy":
+            line = handle_agy(data, root, now_ms)
+        else:
+            line = handle_grok(data, root, now_ms)
         if line:
             print(line)
     except Exception:

@@ -11,6 +11,11 @@
       "profile": "US",
       "tz": "America/New_York",
       "group": "Google AI"
+    },
+    "grok": {
+      "profile": "FI",
+      "tz": "Europe/Helsinki",
+      "group": "xAI • Grok"
     }
   }
 }

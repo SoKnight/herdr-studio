@@ -413,6 +413,58 @@ args = ["--fast"]
         self.assertIn("A problem occurred evaluating root project 'demo'.", e_iss["detail"])
         self.assertEqual(e_iss["ref"]["line"], 12)
 
+    def test_gradle_9_unicode_progress_and_console_verbose_injection(self) -> None:
+        cfg_raw = "\n".join([
+            "│███████████████│ 100% CONFIGURING [3m 55s]",
+            "> IDLE",
+            "> Storing configuration cache state > : > kotlin-reflect-2.4.20.jar > 1.3 MiB/3.6 MiB downloaded",
+            "> : > something",
+            "> IDLE",
+        ])
+        cfg_parsed = runner.parse_run_output(cfg_raw)
+        self.assertEqual(cfg_parsed["build"]["phase"], "CONFIGURING")
+        self.assertEqual(cfg_parsed["build"]["percent"], 100)
+        self.assertEqual(cfg_parsed["build"]["elapsed"], "3m 55s")
+        self.assertEqual(len(cfg_parsed["workers"]), 4)
+        self.assertEqual(cfg_parsed["tasks"], [])
+
+        exec_raw = "\n".join([
+            "> Task :modules:core:compileKotlin",
+            "│███████        │ 48% EXECUTING [19s]",
+            "> :modules:app:compileKotlin > Compiling",
+            "> IDLE",
+        ])
+        exec_parsed = runner.parse_run_output(exec_raw)
+        self.assertEqual(exec_parsed["build"]["phase"], "EXECUTING")
+        self.assertEqual(exec_parsed["build"]["percent"], 48)
+        self.assertEqual(exec_parsed["build"]["elapsed"], "19s")
+        self.assertEqual(len(exec_parsed["workers"]), 2)
+        by_task = {t["path"]: t for t in exec_parsed["tasks"]}
+        self.assertEqual(by_task[":modules:core:compileKotlin"]["status"], "executed")
+        self.assertEqual(by_task[":modules:app:compileKotlin"]["status"], "running")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+            (repo / "gradlew").chmod(0o755)
+            (repo / "build.gradle.kts").write_text("// root\n", encoding="utf-8")
+
+            g_cfg = {"name": "Build", "kind": "gradle", "tasks": ["build"], "args": []}
+            argv, _, _ = runner.build_argv_for_config(g_cfg, repo, "r1", "run", [], None)
+            self.assertIn("--console=verbose", argv)
+
+            g_plain = {"name": "Build", "kind": "gradle", "tasks": ["build"], "args": ["--console=plain"]}
+            argv_plain, _, _ = runner.build_argv_for_config(g_plain, repo, "r2", "run", [], None)
+            self.assertNotIn("--console=verbose", argv_plain)
+
+            g_prop = {"name": "Build", "kind": "gradle", "tasks": ["build"], "args": []}
+            argv_prop, _, _ = runner.build_argv_for_config(g_prop, repo, "r3", "run", ["-Dorg.gradle.console=rich"], None)
+            self.assertNotIn("--console=verbose", argv_prop)
+
+            jvm_cfg = {"name": "App", "kind": "jvm", "mainClass": "com.example.MainKt", "module": ""}
+            jvm_argv, _, _ = runner.build_argv_for_config(jvm_cfg, repo, "r4", "run", [], None)
+            self.assertIn("--console=verbose", jvm_argv)
+
 
 if __name__ == "__main__":
     unittest.main()
