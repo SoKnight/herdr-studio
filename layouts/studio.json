@@ -183,15 +183,8 @@
               "id": "spaces",
               "type": "block",
               "size": { "weight": 1 },
-              "min": 90,
+              "min": 120,
               "content": { "mod": "studio-side", "props": { "part": "spaces" } }
-            },
-            {
-              "id": "agents",
-              "type": "block",
-              "size": { "weight": 1 },
-              "min": 90,
-              "content": { "mod": "studio-side", "props": { "part": "agents" } }
             }
           ]
         },
@@ -253,9 +246,9 @@
                           "veil": 0.15,
                           "lone": true,
                           "header": {
-                            "content": { "mod": "sheet-pane" },
+                            "content": { "mod": "studio-pane" },
                             "program_background": true,
-                            "height": 32
+                            "height": 34
                           }
                         }
                       }
@@ -305,17 +298,12 @@
                         {
                           "id": "files",
                           "type": "block",
-                          "content": { "mod": "files", "props": { "bare": true } }
+                          "content": { "mod": "studio-files", "props": { "bare": true } }
                         },
                         {
                           "id": "changes",
                           "type": "block",
                           "content": { "mod": "studio-review", "props": { "bare": true, "role": "panel" } }
-                        },
-                        {
-                          "id": "usage",
-                          "type": "block",
-                          "content": { "mod": "studio-usage", "props": { "bare": true } }
                         }
                       ]
                     }

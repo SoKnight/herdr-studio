@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Idempotent installer for Herdr Studio (Linux and macOS).
-# Installs the Catppuccin Mocha Mauve theme, studio layout, 4 studio-* mods,
-# local usage CLI helpers, optional keybindings, and Claude Code statusLine.
+# Installs the Catppuccin Mocha Mauve theme, studio layout, 9 studio-* mods,
+# local usage/runner/profiler/MCP CLI helpers, optional keybindings, and statusLine hooks.
 
 set -euo pipefail
 
@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HERDR_DIR="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 BIN_DIR="${HERDR_STUDIO_BIN_DIR:-$HOME/.local/bin}"
 INSTALL_CLAUDE=1
+INSTALL_GROK=1
 INSTALL_KEYS=1
 
 usage() {
@@ -18,6 +19,7 @@ Usage: ./install.sh [options]
 Options:
   --dir <path>    Target herdr-app config directory (default: $HERDR_APP_HOME or ~/.config/herdr-app)
   --no-claude     Do not update ~/.claude/settings.json
+  --no-grok       Do not update ~/.grok/config.toml
   --no-keys       Do not merge layout:studio bindings into keys.json
   -h, --help      Show this help
 EOF
@@ -31,6 +33,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-claude)
       INSTALL_CLAUDE=0
+      shift
+      ;;
+    --no-grok)
+      INSTALL_GROK=0
       shift
       ;;
     --no-keys)
@@ -55,7 +61,7 @@ mkdir -p "$HERDR_DIR/themes" "$HERDR_DIR/layouts" "$HERDR_DIR/mods" "$BIN_DIR"
 cp "$SCRIPT_DIR/themes/catppuccin-mocha-mauve.json" "$HERDR_DIR/themes/"
 cp "$SCRIPT_DIR/layouts/studio.json" "$SCRIPT_DIR/layouts/studio.svg" "$HERDR_DIR/layouts/"
 
-for mod_name in studio-usage studio-review studio-tabs studio-side studio-runner studio-profile; do
+for mod_name in studio-usage studio-review studio-tabs studio-side studio-runner studio-profile studio-editor studio-files studio-pane; do
   rm -rf "$HERDR_DIR/mods/$mod_name"
   cp -R "$SCRIPT_DIR/mods/$mod_name" "$HERDR_DIR/mods/$mod_name"
 done
@@ -119,10 +125,58 @@ else:
 PY
 fi
 
-if command -v herdr-app >/dev/null 2>&1; then
-  echo "==> Running herdr-app check"
-  for mod_name in studio-usage studio-review studio-tabs studio-side studio-runner studio-profile; do
-    HERDR_APP_HOME="$HERDR_DIR" herdr-app check "$HERDR_DIR/mods/$mod_name"
+if [[ "$INSTALL_GROK" -eq 1 ]] && [[ -f "$HOME/.grok/config.toml" ]]; then
+  python3 - "$HOME/.grok/config.toml" "$BIN_DIR/studio-usage-hook" <<'PY'
+import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+cfg_path = Path(sys.argv[1])
+hook_bin = sys.argv[2]
+raw = cfg_path.read_text(encoding="utf-8")
+existing = {}
+if tomllib is not None:
+    try:
+        parsed = tomllib.loads(raw)
+    except Exception:
+        parsed = {}
+    if isinstance(parsed, dict):
+        existing = ((parsed.get("ui") or {}).get("status_line") or {})
+elif "[ui.status_line]" in raw:
+    existing = {"command": "existing"}
+
+if existing:
+    cmd = str(existing.get("command") or "")
+    if "studio-usage-hook" in cmd:
+        print(f"    Grok Build status_line already configured ({cmd})")
+    else:
+        print(f"    kept existing Grok Build status_line ({cmd})")
+else:
+    sep = "" if raw.endswith("\n") else "\n"
+    addition = (
+        f'{sep}\n[ui.status_line]\n'
+        f'type = "command"\n'
+        f'command = "{hook_bin} grok"\n'
+        f'padding = 0\n'
+    )
+    cfg_path.write_text(raw + addition, encoding="utf-8")
+    print(f"    configured Grok Build status_line -> {hook_bin} grok")
+PY
+fi
+
+HERDR_BIN="$(command -v herdr-app 2>/dev/null || true)"
+if [[ -z "$HERDR_BIN" && -x "/Applications/Herdr.app/Contents/MacOS/herdr-app" ]]; then
+  HERDR_BIN="/Applications/Herdr.app/Contents/MacOS/herdr-app"
+fi
+
+if [[ -n "$HERDR_BIN" ]]; then
+  echo "==> Running herdr-app check ($HERDR_BIN)"
+  for mod_name in studio-usage studio-review studio-tabs studio-side studio-runner studio-profile studio-editor studio-files studio-pane; do
+    HERDR_APP_HOME="$HERDR_DIR" "$HERDR_BIN" check "$HERDR_DIR/mods/$mod_name"
   done
 fi
 
