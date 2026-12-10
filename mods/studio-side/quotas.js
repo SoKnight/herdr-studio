@@ -94,11 +94,11 @@ export class QuotasSection {
       ? fmtDuration(w.resetsInSec)
       : (w.leftPct >= 99.9 ? "ready" : "—");
     return h_flex().w_full().h(20).gap(7).items_center().when(stale, e => e.opacity(0.6))
-      .child(div().w(24).flex_none().font_family(monoFont()).text_size(11.5).text_color(t.muted).child(w.label))
-      .child(div().flex_1().h(5).rounded(2.5).bg(color + "26").overflow_hidden()
+      .child(div().w(24).flex_none().whitespace_nowrap().font_family(monoFont()).text_size(11.5).text_color(t.muted).child(w.label))
+      .child(div().flex_1().min_w(12).h(5).rounded(2.5).bg(color + "26").overflow_hidden()
         .child(div().h_full().w(pctWidth(w.leftPct)).rounded(2.5).bg(color)))
-      .child(div().w(36).flex_none().text_right().font_family(monoFont()).text_size(12).font_medium().text_color(color).child(`${Math.round(w.leftPct)}%`))
-      .child(div().w(44).flex_none().text_right().text_size(11).text_color(t.dim).child(reset));
+      .child(div().min_w(34).flex_none().whitespace_nowrap().text_right().font_family(monoFont()).text_size(12).font_medium().text_color(color).child(`${Math.round(w.leftPct)}%`))
+      .child(div().min_w(52).flex_none().whitespace_nowrap().text_right().text_size(11).text_color(t.dim).child(reset));
   }
 
   renderDetailedBar(w, t, stale) {
@@ -109,11 +109,11 @@ export class QuotasSection {
       : (w.leftPct >= 99.9 ? "ready" : "—");
     return v_flex().w_full().flex_none().gap(3).when(stale, e => e.opacity(0.6))
       .child(h_flex().w_full().h(20).gap(7).items_center()
-        .child(div().w(24).flex_none().font_family(monoFont()).text_size(11.5).font_medium().text_color(t.muted).child(w.label))
-        .child(div().flex_1().h(6).rounded(3).bg(color + "26").overflow_hidden()
+        .child(div().w(24).flex_none().whitespace_nowrap().font_family(monoFont()).text_size(11.5).font_medium().text_color(t.muted).child(w.label))
+        .child(div().flex_1().min_w(12).h(6).rounded(3).bg(color + "26").overflow_hidden()
           .child(div().h_full().w(pctWidth(w.leftPct)).rounded(3).bg(color)))
-        .child(div().w(36).flex_none().text_right().font_family(monoFont()).text_size(12).font_medium().text_color(color).child(`${Math.round(w.leftPct)}%`))
-        .child(div().w(44).flex_none().text_right().text_size(11).text_color(t.dim).child(reset)))
+        .child(div().min_w(34).flex_none().whitespace_nowrap().text_right().font_family(monoFont()).text_size(12).font_medium().text_color(color).child(`${Math.round(w.leftPct)}%`))
+        .child(div().min_w(52).flex_none().whitespace_nowrap().text_right().text_size(11).text_color(t.dim).child(reset)))
       .when(Boolean(pace), e => e.child(h_flex().pl(31).items_center().justify_between()
         .child(div().text_size(11).text_color(pace.color).child(pace.text))
         .when(w.elapsedPct !== null && w.elapsedPct !== undefined, el => el.child(div().text_size(11).text_color(t.dim).child(`${Math.round(w.elapsedPct)}% elapsed`)))));

@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, nextCommand, props, run, settings, shared, spaces, theme } from "herdr";
+import { checking, nextCommand, props, run, settings, shared, theme } from "herdr";
 import { agoText, cacheColor, clockStr, fmtDuration, fmtMinSec, fmtTokens, leftColor, paceInfo, pctWidth } from "./model.js";
 
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
@@ -75,20 +75,20 @@ export default class StudioUsage extends View {
 
     if (this.compact) {
       return h_flex().w_full().h(20).gap(7).items_center().when(stale, e => e.opacity(0.6))
-        .child(div().w(tagW).flex_none().font_family(monoFont()).text_size(11).text_color(t.muted).child(w.label))
-        .child(div().flex_1().h(5).rounded(2.5).bg(color + "26").overflow_hidden()
+        .child(div().w(tagW).flex_none().whitespace_nowrap().font_family(monoFont()).text_size(11).text_color(t.muted).child(w.label))
+        .child(div().flex_1().min_w(12).h(5).rounded(2.5).bg(color + "26").overflow_hidden()
           .child(div().h_full().w(pctWidth(w.leftPct)).rounded(2.5).bg(color)))
-        .child(div().w(34).flex_none().text_right().text_size(11).font_medium().text_color(color).child(`${Math.round(w.leftPct)}%`))
-        .child(div().w(44).flex_none().text_right().text_size(10.5).text_color(t.dim).child(reset));
+        .child(div().min_w(34).flex_none().whitespace_nowrap().text_right().text_size(11).font_medium().text_color(color).child(`${Math.round(w.leftPct)}%`))
+        .child(div().min_w(52).flex_none().whitespace_nowrap().text_right().text_size(10.5).text_color(t.dim).child(reset));
     }
 
     return v_flex().w_full().flex_none().gap(3).when(stale, e => e.opacity(0.6))
       .child(h_flex().w_full().h(18).gap(7).items_center()
-        .child(div().w(tagW).flex_none().font_family(monoFont()).text_size(11).font_medium().text_color(t.muted).child(w.label))
-        .child(div().flex_1().h(6).rounded(3).bg(color + "26").overflow_hidden()
+        .child(div().w(tagW).flex_none().whitespace_nowrap().font_family(monoFont()).text_size(11).font_medium().text_color(t.muted).child(w.label))
+        .child(div().flex_1().min_w(12).h(6).rounded(3).bg(color + "26").overflow_hidden()
           .child(div().h_full().w(pctWidth(w.leftPct)).rounded(3).bg(color)))
-        .child(div().w(56).flex_none().text_right().text_size(11.5).font_medium().text_color(color).child(`${Math.round(w.leftPct)}% left`))
-        .child(div().w(48).flex_none().text_right().text_size(10.5).text_color(t.dim).child(reset)))
+        .child(div().min_w(56).flex_none().whitespace_nowrap().text_right().text_size(11.5).font_medium().text_color(color).child(`${Math.round(w.leftPct)}% left`))
+        .child(div().min_w(52).flex_none().whitespace_nowrap().text_right().text_size(10.5).text_color(t.dim).child(reset)))
       .when(Boolean(pace), e => e.child(h_flex().pl(tagW + 7).items_center().justify_between()
         .child(div().text_size(10.5).text_color(pace.color).child(pace.text))
         .when(w.elapsedPct !== null && w.elapsedPct !== undefined, el => el.child(div().text_size(10.5).text_color(t.dim).child(`${Math.round(w.elapsedPct)}% elapsed`)))));
@@ -183,6 +183,7 @@ export default class StudioUsage extends View {
       ? `${fmtTokens(s.contextTokens)} / ${fmtTokens(s.windowTokens)} (${Math.round(pct)}%)`
       : fmtTokens(s.contextTokens);
 
+    const sessMachine = s.paneId?.includes("/") ? s.paneId.split("/")[0] : null;
     const sessIcon = s.agent === "agy"
       ? this.providerIcon("icons/antigravity.svg", false, 13, t)
       : s.agent === "grok"
@@ -194,6 +195,7 @@ export default class StudioUsage extends View {
       .child(h_flex().w_full().gap(6).items_center()
         .child(sessIcon)
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.label))
+        .when(Boolean(sessMachine), el => el.child(this.pill(t, sessMachine, t.muted, "18")))
         .when(Boolean(s.model), el => el.child(h_flex().flex_none().h(18).px(7).items_center().rounded(5)
           .bg(t.accent + "1f").border(1).border_color(t.accent + "44")
           .text_size(10.5).font_medium().text_color(t.accent)
@@ -213,7 +215,6 @@ export default class StudioUsage extends View {
     const bare = props()?.bare === true;
     const report = shared("studio.usage");
     const busyInfo = shared("studio.usage.busy") ?? {};
-    const machine = spaces().find(s => s.active)?.machine ?? null;
     const providers = report?.providers ?? [];
     const sessions = report?.sessions ?? [];
 
@@ -236,7 +237,6 @@ export default class StudioUsage extends View {
         .when(bare, e => e.text_size(12.5))
         .when(!bare, e => e.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Usage"))
-        .when(Boolean(machine), e => e.child(this.pill(t, machine, t.muted, "18")))
         .child(div().flex_1())
         .child(h_flex().h(22).p(1).rounded(6).bg(t.raised).border(1).border_color(t.border)
           .child(segBtn("usage-full", "Full", !this.compact, (_e, cx) => this.toggleCompact(false, cx)))

@@ -1,19 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { agents, checking, exec, layout, nextCommand, notify, openOverlay, panes, run, setShared, settings, shared, spaces, theme, window } from "herdr";
+import { agents, checking, exec, layout, machines, nextCommand, notify, openOverlay, panes, run, setShared, settings, shared, spaces, theme, window } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
-
-// Build the open agent panes list for studio-usage-collect
-const openPanesArg = (agentList, paneList) => {
-  const byPane = new Map((paneList ?? []).map(p => [p.pane, p]));
-  return (agentList ?? [])
-    .map(a => {
-      const key = a.program?.key ?? a.app ?? "";
-      const label = /^\d+$/.test(a.tab_name ?? "") ? `${a.space_name} ${a.tab_name}` : (a.tab_name || a.space_name || key);
-      return { paneId: a.address, agent: key, label, cwd: byPane.get(a.pane)?.cwd ?? null };
-    })
-    .filter(p => p.agent && p.paneId);
-};
+import { collectTargetMachines, groupOpenPanesByMachine, mergeUsageReports } from "./usage.js";
 
 const fmtResetShort = sec => {
   if (sec === null || sec === undefined) return "";
@@ -88,7 +77,8 @@ export default class Tabs extends View {
     this.usageBusy = false;
     this.usagePending = false;
     this.usageTick = 0;
-    this.usageMachine = undefined;
+    this.usageMachinesKey = undefined;
+    this.usageByMachine = new Map();
     try { this.seenAlerts = new Set(JSON.parse(localStorage.getItem("studio_usage.alerts") ?? "[]")); }
     catch { this.seenAlerts = new Set(); }
 
@@ -129,26 +119,60 @@ export default class Tabs extends View {
     if (checking() || this.closed) return;
     if (this.usageBusy) { this.usagePending = true; return; }
     this.usageBusy = true;
-    const space = spaces().find(p => p.active);
-    const machine = space?.machine ?? null;
-    this.usageMachine = machine;
-    if (showBusy) setShared("studio.usage.busy", { busy: true, machine, error: null });
-    const panesJson = JSON.stringify(openPanesArg(agents(), panes()));
-    const collectArgs = ["--panes", panesJson];
-    if (showBusy) collectArgs.push("--force-grok");
+    const spaceList = spaces();
+    const agentList = agents();
+    const paneList = panes();
+    const machineList = machines();
+    const activeMachine = spaceList.find(p => p.active)?.machine ?? null;
+    const targets = collectTargetMachines(spaceList, agentList, machineList);
+    this.usageMachinesKey = JSON.stringify(targets);
+    const { byMachine, orderedPaneIds } = groupOpenPanesByMachine(agentList, paneList, spaceList);
+    if (showBusy) setShared("studio.usage.busy", { busy: true, machine: activeMachine, error: null });
     cx.spawn(async cx => {
       try {
-        const res = await exec("sh", ["-c", 'exec "$HOME/.local/bin/studio-usage-collect" "$@"', "_", ...collectArgs], { on: machine, timeout: 8000 });
+        const results = await Promise.allSettled(targets.map(async target => {
+          const panesJson = JSON.stringify(byMachine.get(target) ?? []);
+          const collectArgs = ["--panes", panesJson];
+          if (showBusy) collectArgs.push("--force-grok");
+          const res = await exec("sh", ["-c", 'exec "$HOME/.local/bin/studio-usage-collect" "$@"', "_", ...collectArgs], { on: target, timeout: 8000 });
+          if (res.code !== 0) throw new Error((res.stderr || res.stdout || "").trim() || `exit ${res.code}`);
+          const report = JSON.parse(res.stdout);
+          if (report?.version !== 1) throw new Error("Invalid collector report version");
+          return { machine: target, report };
+        }));
         if (this.closed) return;
-        if (res.code !== 0) throw new Error((res.stderr || res.stdout || "").trim() || `exit ${res.code}`);
-        const report = JSON.parse(res.stdout);
-        if (report?.version !== 1) throw new Error("Invalid collector report version");
-        setShared("studio.usage", report);
-        setShared("studio.usage.busy", { busy: false, machine, error: null });
-        this.emitUsageAlerts(report);
+
+        const targetSet = new Set(targets);
+        for (const key of [...this.usageByMachine.keys()]) {
+          if (!targetSet.has(key)) this.usageByMachine.delete(key);
+        }
+
+        let succeeded = 0;
+        let firstError = null;
+        for (const r of results) {
+          if (r.status === "fulfilled") {
+            this.usageByMachine.set(r.value.machine, r.value.report);
+            succeeded += 1;
+          } else if (!firstError) {
+            firstError = r.reason;
+          }
+        }
+
+        if (this.usageByMachine.size === 0) {
+          throw firstError ?? new Error("No usage collector succeeded");
+        }
+
+        const merged = mergeUsageReports(this.usageByMachine, { activeMachine, openPaneIds: orderedPaneIds });
+        setShared("studio.usage", merged);
+        setShared("studio.usage.busy", {
+          busy: false,
+          machine: activeMachine,
+          error: succeeded === 0 ? String(firstError?.message ?? firstError) : null,
+        });
+        this.emitUsageAlerts(merged);
       } catch (e) {
         if (this.closed) return;
-        setShared("studio.usage.busy", { busy: false, machine, error: String(e?.message ?? e) });
+        setShared("studio.usage.busy", { busy: false, machine: activeMachine, error: String(e?.message ?? e) });
       } finally {
         this.usageBusy = false;
         if (this.usagePending && !this.closed) {
@@ -334,7 +358,8 @@ export default class Tabs extends View {
 
   render(cx) {
     const t = theme();
-    const space = spaces().find(p => p.active);
+    const spaceList = spaces();
+    const space = spaceList.find(p => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
@@ -356,8 +381,9 @@ export default class Tabs extends View {
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
     const enabled = (shared("workspace.panels") ?? ["files", "changes"]).filter(p => p === "files" || p === "changes");
-    if (!checking() && space && this.usageMachine !== undefined && (space.machine ?? null) !== this.usageMachine) {
-      this.collectUsage(cx, false);
+    if (!checking() && this.usageMachinesKey !== undefined) {
+      const nextKey = JSON.stringify(collectTargetMachines(spaceList, agents(), machines()));
+      if (nextKey !== this.usageMachinesKey) this.collectUsage(cx, false);
     }
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
