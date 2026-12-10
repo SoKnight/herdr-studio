@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { closeOverlay, exec, notify, openOverlay, props, readTextFile, settings } from "herdr";
+import { closeOverlay, exec, notify, openOverlay, props, readTextFile, run, setShared, settings, shared, spaces } from "herdr";
 
 const stop = (_e, cx) => cx.stop_propagation();
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
@@ -96,32 +96,40 @@ function copyReference(fj, cx) {
   copyTextToClipboard(refText, "Copied reference", fj.machine ?? null, cx);
 }
 
-function openInExternalEditor(fj, cx) {
-  const line = Number(fj.line) || 1;
-  const col = Number(fj.column) || 1;
-  cx.spawn(async () => {
-    try {
-      const script = [
-        'for c in idea-ultimate idea "$HOME/.local/share/JetBrains/Toolbox/scripts/idea"; do',
-        '  if command -v "$c" >/dev/null 2>&1 || [ -x "$c" ]; then nohup "$c" --line "$2" "$1" >/dev/null 2>&1 & echo "IntelliJ IDEA"; exit 0; fi',
-        "done",
-        'if command -v code >/dev/null 2>&1; then nohup code -g "$1:$2:$3" >/dev/null 2>&1 & echo "VS Code"; exit 0; fi',
-        'if command -v cursor >/dev/null 2>&1; then nohup cursor -g "$1:$2:$3" >/dev/null 2>&1 & echo "Cursor"; exit 0; fi',
-        'if command -v zed >/dev/null 2>&1; then nohup zed "$1:$2:$3" >/dev/null 2>&1 & echo "Zed"; exit 0; fi',
-        'if command -v xdg-open >/dev/null 2>&1; then nohup xdg-open "$1" >/dev/null 2>&1 & echo "System handler"; exit 0; fi',
-        "exit 1",
-      ].join("\n");
-      const res = await exec("sh", ["-c", script, "_", fj.path, String(line), String(col)], { on: fj.machine ?? null, timeout: 5000 });
-      if (res.code === 0) {
-        const ed = (res.stdout || "").trim() || "Editor";
-        notify({ title: `Opened in ${ed}`, body: `${fj.displayPath}:${line}`, level: "info" });
-      } else {
-        notify({ title: "No GUI editor found", body: "Installed JetBrains/VS Code/Zed CLI not detected in PATH.", level: "warning" });
-      }
-    } catch (e) {
-      notify({ title: "Open failed", body: String(e?.message ?? e), level: "error" });
-    }
+function openInStudioEditor(fj, closeSelf) {
+  const space = spaces().find(s => s.active);
+  if (!space || !fj?.path) return;
+  const on = fj.machine ?? null;
+  const key = `${on ?? ""}::${fj.path}`;
+  const existing = new Set(space.tabs.map(t => t.id));
+  const all = { ...(shared("studio.editor.tabs") ?? {}) };
+  const map = { ...(all[space.id] ?? {}) };
+  for (const [k, tid] of Object.entries(map)) {
+    if (!existing.has(tid)) delete map[k];
+  }
+  if (map[key] && existing.has(map[key])) {
+    all[space.id] = map;
+    setShared("studio.editor.tabs", all);
+    run("tab.select", { id: map[key] });
+    closeSelf?.();
+    return;
+  }
+  const before = new Set(space.tabs.map(t => t.id));
+  const name = String(fj.path).split(/[\\/]/).pop() || fj.path;
+  run("tab.new", {
+    space: space.id,
+    name,
+    mod: "studio-editor",
+    props: { path: fj.path, on, repo: fj.repo ?? null, line: Number(fj.line) || 1, space: space.id },
   });
+  const after = spaces().find(s => s.id === space.id);
+  const created = after?.tabs.find(t => !before.has(t.id))?.id ?? null;
+  if (created) {
+    map[key] = created;
+    all[space.id] = map;
+    setShared("studio.editor.tabs", all);
+  }
+  closeSelf?.();
 }
 
 export function renderFileJumpDialog(view, t, cx) {
@@ -188,7 +196,7 @@ export function renderFileJumpDialog(view, t, cx) {
           .font_family(monoFont()).text_size(11).font_medium().text_color(sevColor).child(locSuffix)))
       .child(h_flex().gap(6).flex_none().items_center()
         .child(actionPill("fj-copy", "Copy ref", null, () => copyReference(fj, cx)))
-        .child(actionPill("fj-open", "Open in Editor", t.accent, () => openInExternalEditor(fj, cx)))
+        .child(actionPill("fj-open", "Edit in Tab", t.accent, () => openInStudioEditor(fj, closeSelf)))
         .child(div().id("fj-close").size(24).flex_none().flex().items_center().justify_center()
           .rounded(6).cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
           .accessibility_label("Close").on_mouse_down("left", stop).on_click(closeSelf)
@@ -204,6 +212,6 @@ export function renderFileJumpDialog(view, t, cx) {
       .child(div().text_size(12.5).font_medium().text_color(t.ansi1).child(data.error))
       .child(div().font_family(monoFont()).text_size(11).text_color(t.dim).child(`${fj.path}:${fj.line}`))))
     .when(!data.loading && !data.error, el => el.child(v_flex().id("fj-code-scroll").flex_1().w_full().min_h(0).min_w(0).py(8).pr(10)
-      .overflow_y_scrollbar().mode("hover").track_scroll(view.jumpScroll)
+      .overflow_y_scroll().track_scroll(view.jumpScroll)
       .children(codeRows)));
 }
