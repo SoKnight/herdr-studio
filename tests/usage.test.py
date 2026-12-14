@@ -93,8 +93,48 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(agy_win["gemini-5h"]["groupLabel"], "Gemini")
         self.assertEqual(agy_win["3p-weekly"]["groupLabel"], "Claude/GPT")
         self.assertEqual(len(report["sessions"]), 2)
+        by_pane = {s["paneId"]: s for s in report["sessions"]}
+        self.assertEqual(by_pane["t1"]["cwd"], "/tmp/demo-repo")
+        self.assertEqual(by_pane["t2"]["cwd"], "/tmp/demo-repo2")
         self.assertEqual(report["summary"]["minLeftPct"], 15.0)
         self.assertTrue(any(a["threshold"] == 20 for a in report["summary"]["alerts"]))
+
+    def test_exact_terminal_match_does_not_regress_to_stale_other_project_session(self):
+        sdir = self.tmp / "state" / "claude" / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        now_ms = int(time.time() * 1000)
+        # Older session on same terminal in a previous project (3 days ago, non-zero tokens)
+        (sdir / "old-infra.json").write_text(json.dumps({
+            "provider": "claude",
+            "session_id": "old-infra",
+            "cwd": "/tmp/infrastructure",
+            "model": "Opus",
+            "context_tokens": 90000,
+            "window_tokens": 1000000,
+            "context_pct": 9.0,
+            "updated_at_ms": now_ms - 3 * 86400 * 1000,
+            "herdr_terminal": "t3t",
+        }), encoding="utf-8")
+        # Current session on same terminal in new project (just resumed/cleared, 0 tokens)
+        (sdir / "new-gate.json").write_text(json.dumps({
+            "provider": "claude",
+            "session_id": "new-gate",
+            "cwd": "/tmp/universe-gate",
+            "model": "Opus",
+            "context_tokens": 0,
+            "window_tokens": 1000000,
+            "context_pct": 0.0,
+            "updated_at_ms": now_ms,
+            "herdr_terminal": "t3t",
+        }), encoding="utf-8")
+
+        panes = json.dumps([
+            {"paneId": "workstation/t3t", "agent": "claude", "label": "gate", "cwd": "/tmp/infrastructure"},
+        ])
+        r = subprocess.run([str(COLLECT), "--panes", panes], text=True, capture_output=True, env=self.env, check=True)
+        sessions = json.loads(r.stdout)["sessions"]
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["cwd"], "/tmp/universe-gate")
 
     def test_optional_isolation_config(self):
         mock_ctl = self.tmp / "mock-proxy-ctl"

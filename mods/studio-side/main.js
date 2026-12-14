@@ -100,7 +100,7 @@ export default class SheetSide extends View {
         .bg(t.ansi1 + "1a").hover(s => s.bg(t.ansi1 + "36"))
         .on_click(() => run("agent.focus", { terminal: a.address }))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground)
-          .child(`${a.space_name} · ${a.program?.name ?? a.app ?? "Agent"}`))
+          .child(`${this.spaces?.displayName(a.space, a.space_name) ?? a.space_name} · ${a.program?.name ?? a.app ?? "Agent"}`))
         .child(div().text_size(11.5).font_semibold().text_color(t.ansi1).child("→"))));
   }
 

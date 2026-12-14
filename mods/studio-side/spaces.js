@@ -6,6 +6,7 @@
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, spaces, machines, panes, run, openOverlay, exec, hc, setAgentOrder, settings, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { effectivePaneCwd, resolveSpaceLocations, resolveSpaceName, sessionsMapFromUsage } from "./resolve.js";
 
 const monoFont = () => settings().font_family ?? "JetBrains Mono";
 const stop = (_e, cx) => cx.stop_propagation();
@@ -37,28 +38,22 @@ function agentDisplayName(a, tabsById, sess) {
   return sess?.model || prog;
 }
 
-// Where a space is now: its first terminal's live folder, else where it was made.
+// Where a space is now: its first terminal's live folder (preferring the agent's
+// reported session cwd when available), else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 export function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+  const sessions = sessionsMapFromUsage(shared("studio.usage"));
+  for (const p of ps) {
+    if (!tabs.has(p.tab)) continue;
+    const cwd = effectivePaneCwd(p, sessions);
+    if (cwd) return cwd;
+  }
+  return s.folder;
 }
 
 function spaceLocations(sp, ps) {
-  const spaceByTab = new Map();
-  const cwdBySpace = new Map();
-  for (const s of sp) for (const tab of s.tabs ?? []) spaceByTab.set(tab.id, s.id);
-  // Pane order decides the first live folder, even for a space with multiple tabs.
-  for (const pane of ps) {
-    const id = spaceByTab.get(pane.tab);
-    if (id && pane.cwd && !cwdBySpace.has(id)) cwdBySpace.set(id, pane.cwd);
-  }
-  const locations = sp.map(s => {
-    const machine = s.machine ?? null;
-    const cwd = cwdBySpace.get(s.id) ?? s.folder;
-    return { machine, cwd, key: JSON.stringify([machine, cwd]) };
-  });
-  return { spaceByTab, locations };
+  return resolveSpaceLocations(sp, ps, sessionsMapFromUsage(shared("studio.usage")));
 }
 const RAIL_CELL = 32;
 // A space's name and its git tail never shrink below this, so a short one ("api")
@@ -164,6 +159,7 @@ export class SpaceList {
     this.agentsBySpace = new Map();
     this.sessionsByPane = new Map();
     this.tabsById = new Map();
+    this.displayNames = new Map();
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
@@ -393,15 +389,24 @@ export class SpaceList {
       && this.ordering.machines.every(name => ms.some(m => m.name === name && m.layout === "ready"));
   }
 
+  displayName(spaceId, fallback = "") {
+    return this.displayNames.get(spaceId) ?? fallback;
+  }
+
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered(sp, ms) {
     const { locations } = spaceLocations(sp, panes());
     const now = Date.now();
+    this.displayNames = new Map();
     const list = sp.map((w, i) => {
-      const key = locations[i].key;
+      const loc = locations[i];
+      const key = loc.key;
       if (!this.shown.has(w.id) && (key in this.git || now - (this.born[w.id] ??= now) > 1500))
         this.shown.add(w.id);
-      return { w, i, g: this.git[key] ?? null };
+      const g = this.git[key] ?? null;
+      const name = resolveSpaceName(w, loc, g);
+      this.displayNames.set(w.id, name);
+      return { w, i, g, name };
     });
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
@@ -624,9 +629,10 @@ export class SpaceList {
           .child(`⚡${Math.round(sess.cacheHitPct)}%${warmStr}`)))));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
+  row({ w, i, g, tree, name }, t, fill, fromIndex, sp) {
     const on = w.active;
-    const emoji = EMOJI.exec(w.name)?.[0];
+    const displayName = name ?? w.name;
+    const emoji = EMOJI.exec(displayName)?.[0];
     const letters = lettersOn();
     const childAgents = this.agentsBySpace.get(w.id) ?? [];
     const hasAgents = childAgents.length > 0;
@@ -647,13 +653,13 @@ export class SpaceList {
       .when(!hasAgents && on, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .when(Boolean(tree), el => el.pl(18).child(svg("mods/workspace-chrome/branch.svg").size(13.5).flex_none().text_color(t.dim)))
-      .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+      .when(!tree && letters, el => el.child(letterMark(displayName, fill, 18, 10.5)))
       .when(!tree && !letters, el => el.child(h_flex().w(14).flex_none().items_center().justify_center()
         .child(emoji ? div().text_size(13.5).child(emoji) : div().size(9).rounded(3).bg(fill))))
       .child(div().flex_initial().min_w(SIDE_MIN).truncate().font_semibold().text_size(13)
         .text_color(on ? t.foreground : t.muted)
-        .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-      .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+        .child(emoji && !tree ? displayName.slice(emoji.length).trimStart() : displayName))
+      .child(g ? this.gitTail(g, tree, displayName, t) : div().flex_1())
       .when(hasAgents && folded && hasBlocked, el => el.child(h_flex().h(17).px(5).flex_none().items_center().justify_center().rounded(4)
         .bg(t.ansi1).text_color("#11111b").text_size(10.5).font_bold().child("!")))
       .when(hasAgents && folded && !hasBlocked && hasWorking, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
@@ -707,8 +713,9 @@ export class SpaceList {
           .children(childAgents.map(a => this.renderAgentChild(a, t))))));
   }
 
-  compact({ w }, t, fill) {
-    const emoji = EMOJI.exec(w.name)?.[0];
+  compact({ w, name }, t, fill) {
+    const displayName = name ?? w.name;
+    const emoji = EMOJI.exec(displayName)?.[0];
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -721,9 +728,9 @@ export class SpaceList {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))
-      .tooltip(w.name)
+      .tooltip(displayName)
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
-      .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)
+      .child(lettersOn() ? letterMark(displayName, fill, 18, 10.5)
         : emoji ? div().text_size(14).child(emoji)
         : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
@@ -733,7 +740,7 @@ export class SpaceList {
     const ms = machines();
     const allAgents = agents();
     this.tabsById = new Map(sp.flatMap(s => s.tabs ?? []).map(tab => [tab.id, tab]));
-    this.sessionsByPane = new Map((shared("studio.usage")?.sessions ?? []).map(s => [s.paneId, s]));
+    this.sessionsByPane = sessionsMapFromUsage(shared("studio.usage"));
     this.agentsBySpace = new Map();
     for (const a of allAgents) {
       if (!this.agentsBySpace.has(a.space)) this.agentsBySpace.set(a.space, []);

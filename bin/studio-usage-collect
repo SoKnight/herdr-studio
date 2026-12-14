@@ -924,13 +924,30 @@ def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
     claimed: set[tuple[str, str]] = set()
     matched_by_idx: dict[int, dict] = {}
 
-    # Pass 1: exact terminal ID match (prefer candidates with non-zero context tokens)
+    # Pass 1: exact terminal ID match. Prefer the newest session, only skipping a
+    # 0-token stub for a recent non-zero session (within 60s, same cwd or anon-*).
     for idx, _p, _pane_id, bare_id, agent, _cwd in entries:
         pool = pools[agent]
         exact = [s for s in pool if (s.get("herdr_terminal") or "").strip() == bare_id]
         if not exact:
             continue
-        cand = next((s for s in exact if (s.get("context_tokens") or 0) > 0), exact[0])
+        newest = exact[0]
+        if (newest.get("context_tokens") or 0) > 0:
+            cand = newest
+        else:
+            newest_ts = newest.get("updated_at_ms") or 0
+            newest_sid = str(newest.get("session_id") or "")
+            newest_cwd = newest.get("cwd") or ""
+            is_anon = newest_sid.startswith("anon-")
+            cand = next(
+                (
+                    s for s in exact[1:]
+                    if (s.get("context_tokens") or 0) > 0
+                    and (newest_ts - (s.get("updated_at_ms") or 0)) <= 60_000
+                    and (is_anon or not newest_cwd or (s.get("cwd") or "") == newest_cwd)
+                ),
+                newest,
+            )
         matched_by_idx[idx] = cand
         claimed.add((agent, str(cand.get("session_id") or "")))
 
@@ -1009,6 +1026,7 @@ def collect_sessions(root: Path, panes: list[dict], now_ms: int) -> list[dict]:
             "agent": agent,
             "label": str(p.get("label") or agent),
             "chatTitle": chat_title,
+            "cwd": str(matched.get("cwd") or ""),
             "model": model,
             "contextTokens": ctx_tokens,
             "windowTokens": win_tokens,
